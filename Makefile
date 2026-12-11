@@ -1,5 +1,6 @@
-# gpufoam build. CUDA toolkit from the project venv (pip nvidia-cuda-nvcc); override CUDA=... for a system install.
-CUDA ?= $(CURDIR)/.venv/lib/python3.12/site-packages/nvidia/cu13
+# gpufoam build. Set CUDA=... if the toolkit is elsewhere, on the command line or in an untracked local.mk.
+-include local.mk
+CUDA ?= /usr/local/cuda
 NVCC := $(CUDA)/bin/nvcc
 CXX ?= g++
 CXXFLAGS := -O3 -std=c++20 -fopenmp -march=native -ffp-contract=off -Wall -Wno-unused-result
@@ -70,18 +71,3 @@ build/gfrun_amgx_fp32_correction: tests/gfrun.cu src/amgx_pressure.cuh build/lib
 
 build/test_amgx_cheby4: tests/test_amgx_cheby4.cpp Makefile
 	$(CXX) $(CXXFLAGS) -Wno-deprecated-enum-enum-conversion -I$(AMGX)/include $< -o $@ $(AMGX_LINK)
-
-# Farassat 1A acoustics (used by tools/gff1a.py).
-build/libgff1a.so: src/f1a.cu src/f1a.h Makefile
-	@mkdir -p build
-	$(NVCC) $(NVFLAGS) -shared -Xcompiler -fPIC $< -o $@ $(LDCUDA)
-
-test_f1a: build/libgff1a.so
-	$(FA_PYTHON) tests/test_f1a.py
-FA_PYTHON ?= $(HOME)/FoamAcoustics/.venv/bin/python
-
-# test_f1a: parity with the Python reference, exact retarded-time solution, in-situ runs.
-test_acoustics: build/libgff1a.so build/gfrun_exact
-	$(FA_PYTHON) tests/test_f1a.py
-	$(FA_PYTHON) tests/test_f1a_exact.py
-	$(FA_PYTHON) tests/test_acoustics_insitu.py

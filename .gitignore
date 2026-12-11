@@ -1,6 +1,7 @@
 # build outputs and environments
 build/
 .venv/
+local.mk
 __pycache__/
 # AMGX is cloned separately (commit pinned in README.md of this repo)
 third_party/

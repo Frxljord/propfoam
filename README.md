@@ -25,15 +25,13 @@
 
 These are not included in the repository.
 
-- **CUDA toolkit.** The Makefile looks in `.venv` (pip `nvidia-cuda-nvcc`); override with `make CUDA=/path`.
+- **CUDA toolkit.** The Makefile looks in `/usr/local/cuda`; override with `make CUDA=/path`.
 - **AMGX** in `third_party/AMGX`, built as `third_party/AMGX/build/libamgxsh.so`. Building it requires CMake, the CUDA toolkit and the CUDA BLAS/solver libraries.
 
   ```bash
   git clone https://github.com/NVIDIA/AMGX third_party/AMGX
   git -C third_party/AMGX checkout 91a8413ef267b1c32aff4014c02820e1c5897ac2
   ```
-
-- **Python reference F1A package**, only for the acoustics tests and `tools/gff1a.py`.
 
 ### 2. Build
 
@@ -82,7 +80,7 @@ build/gfrun_exact CASE --iters 50 --fixed-iters
 
 ## Acoustics (Farassat 1A)
 
-`gfrun` can predict observer noise while it runs. It uses impermeable F1A on a wall patch (a CUDA port of a Python F1A solver), including the surface-normal-rate term `p dn/dt` of "Modified Formulation 1A" ([arXiv:2606.07081](https://arxiv.org/abs/2606.07081), Eq. 11): the whole vector `p n` is differentiated in time.
+`gfrun` can predict observer noise while it runs. It uses impermeable F1A on a wall patch, including the surface-normal-rate term `p dn/dt` of "Modified Formulation 1A" ([arXiv:2606.07081](https://arxiv.org/abs/2606.07081), Eq. 11): the whole vector `p n` is differentiated in time.
 
 ```bash
 build/gfrun CASE --acoustic-freq 20000 --observer 1.88 0 0 --observer 0 1.88 0
@@ -98,7 +96,7 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 | `--sound-speed C` | Default 343. |
 | `--acoustic-revs N` | Steady MRF only: revolutions of signal to record (default 4). |
 | `--acoustic-write-every N` | Transient: append finished samples to the CSV every N samples (default 50). |
-| `--acoustic-bdf2` | Second-order source derivative (default: backward Euler, as the Python reference). |
+| `--acoustic-bdf2` | Second-order source derivative (default: backward Euler). |
 | `--acoustic-dump` | Also write sampled surface data to `OUT/acoustic_surface/`. |
 
 ### Source motion
@@ -113,28 +111,9 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 ### Behaviour to expect
 
 - Delays are the physical `r/c`, so observer samples before the first arrival are zero. In transient runs the signal is complete only after the largest delay has passed (printed at startup).
-- The very first samples include the startup derivative, as in the Python reference.
+- The very first samples include the startup derivative.
 - GPU memory is bounded: only observer samples within the largest delay (plus one write interval) are held, in addition to per-face state and 40 bytes per planned sample of time tables.
 - Acoustic history is not carried over a restart.
-
-### Offline use
-
-Works on any Python reference solver object, with the same results as `solver.predict`. Offline covers permeable surfaces too; in-situ is impermeable only.
-
-```bash
-make build/libgff1a.so
-```
-
-```python
-import gff1a                      # tools/gff1a.py
-result = gff1a.predict(solver, observers)
-```
-
-### Tests
-
-```bash
-make test_acoustics
-```
 
 ## Performance and accuracy
 
