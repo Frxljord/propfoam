@@ -1,0 +1,62 @@
+// mesh.hpp: host-side polyMesh + finite-volume geometry, computed with OpenFOAM v2512's algorithms
+// (primitiveMeshTools, basicFvGeometryScheme, fvPatch::delta, MRFZone::setMRFFaces, meshWave wall distance).
+#pragma once
+#include "foam_io.hpp"
+
+#include <array>
+#include <string>
+#include <vector>
+
+namespace gf {
+
+using V3 = std::array<double, 3>;
+
+enum class PatchKind { Patch, Wall };
+
+struct Patch {
+    std::string name;
+    PatchKind kind = PatchKind::Patch;
+    int start = 0;   // first global face index
+    int size = 0;
+    int bstart = 0;  // offset into boundary-face arrays (start - nInternalFaces)
+};
+
+struct Mesh {
+    int nCells = 0, nInternalFaces = 0, nFaces = 0, nPoints = 0;
+    int nBFaces() const { return nFaces - nInternalFaces; }
+
+    std::vector<double> points;                  // 3*nPoints
+    std::vector<int32_t> faceOffsets, faceLabels;
+    std::vector<int32_t> owner, neighbour;       // owner: nFaces, neighbour: nInternalFaces
+    std::vector<Patch> patches;
+    std::vector<int32_t> bfacePatch;             // patch id per boundary face
+
+    // geometry (SoA, component-major: x[0..n), y[n..2n), z[2n..3n))
+    std::vector<double> Cf, Sf, magSf;           // nFaces
+    std::vector<double> C, V;                    // nCells
+    std::vector<double> weights, deltaCoeffs, nonOrthDeltaCoeffs, corrVec; // nFaces (corrVec 3*nFaces)
+
+    // cell -> faces CSR in increasing face index (internal + boundary), sign +1 owner / -1 neighbour
+    std::vector<int32_t> cellFaceStart, cellFaces;
+
+    // off-diagonal CSR (row = cell): column, face, isUpper(1: coefficient upper[f] in row owner)
+    std::vector<int32_t> rowStart, colIdx, nzFace; std::vector<int8_t> nzUpper;
+
+    // MRF (single zone)
+    std::vector<int8_t> zoneCell;                // 1 if cell in rotating zone
+    std::vector<int8_t> mrfFace;                 // per face: 0 none, 1 internal/included, 2 excluded
+
+    // wall distance (meshWave emulation) and near-wall distance (nearWallDist)
+    std::vector<double> y;                       // nCells
+    std::vector<double> yB;                      // boundary faces (wall: 1e-15)
+    std::vector<double> nearWallY;               // boundary faces (wall patches only, else 0)
+
+    void read(const std::string& caseDir, const std::string& zoneName);
+    void computeGeometry();
+    void buildAddressing();
+    void computeWallDistance();
+    void setMRF(const std::string& zoneName, const std::map<std::string, std::vector<int32_t>>& zones);
+    int patchID(const std::string& n) const;
+};
+
+} // namespace gf
