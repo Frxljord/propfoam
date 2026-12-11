@@ -1,4 +1,4 @@
-# gpufoam
+# propfoam
 
 GPU CFD runner for OpenFOAM cases (steady and transient, sliding-mesh rotation, in-situ Farassat 1A acoustics).
 Usage and options: [README.txt](README.txt).
