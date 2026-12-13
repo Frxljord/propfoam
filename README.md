@@ -117,25 +117,76 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 
 ## Performance and accuracy
 
-50 steps on a 529,316-cell case (`ser050`), on a shared GPU:
+### Test case
 
-| Pressure backend | Time |
+Steady SIMPLEC (`consistent yes`) run of a two-bladed propeller: 1,987,052 cells, frozen-rotor MRF at 685.08 rad/s (6542 rpm), `kOmegaSSTGamma`, 2 non-orthogonal correctors, relaxation p 0.3 / U 0.7. Every run does exactly 10,000 iterations from the same initial fields.
+
+### Hardware and software
+
+| | |
 | --- | --- |
-| Native exact DIC | ~40.4 s |
-| FP64 AMGX (default) | ~13.6 s |
-| Native Jacobi-Chebyshev | ~4.9 s |
+| GPU | NVIDIA RTX PRO 4500 Blackwell, 32 GB (driver 595.112.07, CUDA 13.5) |
+| CPU | AMD EPYC 9825, 144 cores / 288 threads |
+| RAM | 498 GiB |
+| OS | Ubuntu 26.04.1 |
+| Reference | OpenFOAM v2512 `simpleFoam`, 48 MPI ranks, `scotch` decomposition, renumbered mesh |
 
-> [!NOTE]
-> These are timings on **unconverged** iterates and do not establish equal converged flow.
+`kOmegaSSTGamma` is not part of stock v2512; the reference run loads it from a separate library that is not in this repository.
 
-AMGX is faster than the exact GPU algorithm but not numerically identical to native OpenFOAM or its exact GPU twin. Tightly converged identical pressure systems agreed within 1.2e-7 relative L2. At step 50, AMGX and native Chebyshev differed by:
+### Speed
 
-| Quantity | Difference |
-| --- | --- |
-| Thrust | 0.42% |
-| Torque | 0.64% |
-| Velocity field (relative L2) | 1.97% |
-| k field (relative L2) | 6.17% |
+| Solver | Momentum smoother | Time per iteration | 10,000 iterations | vs OpenFOAM |
+| --- | --- | ---: | ---: | ---: |
+| OpenFOAM, 48 cores | symGaussSeidel | 350 ms | 77.5 min | 1.0x |
+| AMGX (default) | OpenFOAM order | 195.3 ms | 32.5 min | 1.8x |
+| AMGX | coloured | 164.1 ms | 27.4 min | 2.1x |
+| Chebyshev | OpenFOAM order | 159.8 ms | 26.6 min | 2.2x |
+| Chebyshev | coloured | 131.2 ms | 21.9 min | 2.7x |
+
+- GPU figures are the solve time divided by 10,000, without the 6.5 s setup. No other process used the GPU during these four runs.
+- The OpenFOAM figure is the median time per iteration. Its mean was 465 ms (hence 77.5 min) because other jobs loaded the CPU for part of the run. The speed-up column uses the median.
+
+### Thrust, torque and residuals
+
+![Thrust and torque against iteration](docs/benchmark/forces.png)
+
+The plots show the OpenFOAM-order smoother and leave out the first 500 iterations of the forces. The coloured runs end at the same values, as the table shows.
+
+| Solver | Thrust [N] | vs OpenFOAM | Torque [N m] | vs OpenFOAM |
+| --- | ---: | ---: | ---: | ---: |
+| OpenFOAM | 7.255 ± 0.002 | | 0.1273 ± 0.0001 | |
+| AMGX | 7.151 ± 0.005 | -1.4% | 0.1299 ± 0.0001 | +2.1% |
+| AMGX, coloured | 7.148 ± 0.013 | -1.5% | 0.1298 ± 0.0003 | +2.0% |
+| Chebyshev | 7.240 ± 0.013 | -0.2% | 0.1278 ± 0.0006 | +0.4% |
+| Chebyshev, coloured | 7.237 ± 0.011 | -0.3% | 0.1278 ± 0.0005 | +0.4% |
+
+Mean ± standard deviation over iterations 8,001-10,000.
+
+![Initial residuals against iteration](docs/benchmark/residuals.png)
+
+Residuals are 100-iteration rolling medians. They level off early in every run while the forces keep moving, so a flat residual does not by itself mean settled forces here. AMGX follows OpenFOAM's thrust between about iterations 4,000 and 6,000, then settles lower.
+
+### Noise
+
+Overall sound pressure level (dB re 20 µPa) at 1.88 m, from the final blade pressure of each run. Elevation is measured from the rotor plane, positive towards +z. The OpenFOAM column applies the same F1A code to OpenFOAM's solution.
+
+| Elevation | OpenFOAM | AMGX | AMGX, coloured | Chebyshev | Chebyshev, coloured |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| +80° | 36.4 | 32.5 | 32.7 | 37.6 | 37.0 |
+| +60° | 51.5 | 50.8 | 50.8 | 51.8 | 51.7 |
+| +40° | 58.5 | 58.2 | 58.2 | 58.6 | 58.6 |
+| +20° | 62.5 | 62.4 | 62.4 | 62.6 | 62.6 |
+| 0° | 64.8 | 64.8 | 64.8 | 64.8 | 64.8 |
+| -20° | 65.1 | 65.2 | 65.2 | 65.2 | 65.2 |
+| -40° | 62.9 | 62.9 | 62.9 | 62.9 | 62.9 |
+| -60° | 56.3 | 56.3 | 56.3 | 56.4 | 56.4 |
+| -80° | 38.5 | 38.4 | 38.4 | 38.5 | 38.5 |
+
+On the axis (±90°) the signal is zero, as expected for steady loading. Computing the noise took 10 s per run (19 observers, 4 revolutions, 3,600 samples per revolution).
+
+### AMGX accuracy
+
+Tightly converged identical pressure systems, solved by AMGX and natively, agreed within 1.2e-7 relative L2.
 
 ## Notes
 
