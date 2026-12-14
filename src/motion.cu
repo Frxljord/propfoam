@@ -479,7 +479,7 @@ void Simple::relabel()
         forEach(n, [=] __device__(long i) { for (int c = 0; c < nComp; ++c) d[c * n + q[i]] = s[c * n + i]; });
     };
     for (Field* f : {&U, &p, &k, &omega, &nut, &gam}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
-    for (auto* a : {&U0, &U00, &k0, &k00, &om0, &om00, &ga0, &ga00, &Pklim}) permute(*a, cp);
+    for (auto* a : {&U0, &U00, &k0, &k00, &om0, &om00, &ga0, &ga00, &Pklim, &fdTilda}) permute(*a, cp);
     permute(Ub0, bp); permute(Ub00, bp);
     CK(cudaDeviceSynchronize());
 }

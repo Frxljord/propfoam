@@ -279,6 +279,7 @@ void Mesh::computeWallDistance()
         for (int j = faceOffsets[f]; j < faceOffsets[f + 1]; ++j) { int pt = faceLabels[j];
             for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) if (std::find(out.begin(), out.end(), ptFaces[k]) == out.end()) out.push_back(ptFaces[k]); }
     };
+    std::vector<int> nearFace;
     // 1) meshWave (FaceCellWave<wallPoint>, serial, propagationTol 0.01): exact replica of the propagation order,
     //    including wallPoint::update's absolute "diff < SMALL" rejection on squared distances.
     {
@@ -294,6 +295,7 @@ void Mesh::computeWallDistance()
         std::vector<V3> fOrig(nFaces, V3{1e300, 1e300, 1e300}), cOrig(nC, V3{1e300, 1e300, 1e300});
         std::vector<double> fD2(nFaces, -1.0), cD2(nC, -1.0);
         std::vector<char> fChanged(nFaces, 0), cChanged(nC, 0);
+        std::vector<int> fWall(nFaces, -1), cWall(nC, -1);   // nearest wall face (wallDistAddressing)
         std::vector<int> changedFaces, changedCells;
         auto update = [&](double& d2, V3& orig, const V3& pt, const V3& o2) {
             V3 dv = sub(pt, o2); const double dist2 = dot(dv, dv);
@@ -303,7 +305,7 @@ void Mesh::computeWallDistance()
             if ((diff < SMALLV) || ((d2 > SMALLV) && (diff / d2 < tol))) return false;
             d2 = dist2; orig = o2; return true;
         };
-        for (int w = 0; w < nW; ++w) { int f = wallFaces[w]; fOrig[f] = FC(f); fD2[f] = 0.0; fChanged[f] = 1; changedFaces.push_back(f); }
+        for (int w = 0; w < nW; ++w) { int f = wallFaces[w]; fOrig[f] = FC(f); fWall[f] = f; fD2[f] = 0.0; fChanged[f] = 1; changedFaces.push_back(f); }
         for (int iter = 0; iter < nC + 1; ++iter) {
             for (int f : changedFaces) {
                 const V3 o = fOrig[f];
@@ -311,7 +313,7 @@ void Mesh::computeWallDistance()
                 for (int c : cells2) {
                     if (c < 0) continue;
                     if (cOrig[c] == o) continue;
-                    if (update(cD2[c], cOrig[c], CC(c), o) && !cChanged[c]) { cChanged[c] = 1; changedCells.push_back(c); }
+                    if (update(cD2[c], cOrig[c], CC(c), o)) { cWall[c] = fWall[f]; if (!cChanged[c]) { cChanged[c] = 1; changedCells.push_back(c); } }
                 }
                 fChanged[f] = 0;
             }
@@ -322,7 +324,7 @@ void Mesh::computeWallDistance()
                 for (int k = cs[c]; k < cs[c + 1]; ++k) {
                     int f = cf[k];
                     if (fOrig[f] == o) continue;
-                    if (update(fD2[f], fOrig[f], FC(f), o) && !fChanged[f]) { fChanged[f] = 1; changedFaces.push_back(f); }
+                    if (update(fD2[f], fOrig[f], FC(f), o)) { fWall[f] = cWall[c]; if (!fChanged[f]) { fChanged[f] = 1; changedFaces.push_back(f); } }
                 }
                 cChanged[c] = 0;
             }
@@ -330,6 +332,7 @@ void Mesh::computeWallDistance()
             if (changedFaces.empty()) break;
         }
         for (int c = 0; c < nC; ++c) y[c] = cD2[c] > -SMALLV ? std::sqrt(cD2[c]) : cD2[c];
+        nearFace = cWall;
         // wall patches: fixedValue (wave patch distance sqrt(d2) + SMALL); other patches: zeroGradient
         for (int b = 0; b < nB; ++b) { int f = nInternalFaces + b;
             yB[b] = patches[bfacePatch[b]].kind == PatchKind::Wall ? (fD2[f] > -SMALLV ? std::sqrt(fD2[f]) + 1e-15 : fD2[f]) : -1.0; }
@@ -337,14 +340,14 @@ void Mesh::computeWallDistance()
     // 2) correctBoundaryCells: wall-face cells (last face wins, as in OpenFOAM), then point cells not yet set
     std::vector<char> found(nC, 0);
     {
-        std::vector<double> dist(nW); std::vector<int> nb;
+        std::vector<double> dist(nW); std::vector<int> nb, distFace(nW);
 #pragma omp parallel for schedule(dynamic, 256) private(nb)
         for (int w = 0; w < nW; ++w) {
             int f = wallFaces[w]; V3 cc = CC(owner[f]); pointNbrFaces(f, nb);
-            double d = 1e300; for (int g : nb) d = std::min(d, faceDist(g, cc));
-            dist[w] = d;
+            double d = 1e300; int best = f; for (int g : nb) { const double dg = faceDist(g, cc); if (dg < d) { d = dg; best = g; } }
+            dist[w] = d; distFace[w] = best;
         }
-        for (int w = 0; w < nW; ++w) { int c = owner[wallFaces[w]]; y[c] = dist[w]; found[c] = 1; }
+        for (int w = 0; w < nW; ++w) { int c = owner[wallFaces[w]]; y[c] = dist[w]; nearFace[c] = distFace[w]; found[c] = 1; }
         // nearWallDist: same smallestDist for the face's own cell
         for (int w = 0; w < nW; ++w) nearWallY[wallFaces[w] - nInternalFaces] = dist[w];
     }
@@ -366,11 +369,29 @@ void Mesh::computeWallDistance()
         for (auto& v : pc) std::sort(v.begin(), v.end());
         for (int pt : meshPoints) for (int c : pc[pt]) if (!found[c]) {
             double d = 1e300; V3 cc = CC(c);
-            for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) d = std::min(d, faceDist(ptFaces[k], cc));
+            for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) { const double dk = faceDist(ptFaces[k], cc); if (dk < d) { d = dk; nearFace[c] = ptFaces[k]; } }
             y[c] = d; found[c] = 1;
         }
     }
     for (int b = 0; b < nB; ++b) if (patches[bfacePatch[b]].kind != PatchKind::Wall) yB[b] = y[owner[nInternalFaces + b]];
+    // IDDES filter width: maxDeltaxyz and the wall-normal face-to-face span of IDDESDelta.
+    // Deliberate difference from OpenFOAM v2512: there cellDistFuncs::correctBoundaryCells stores a patch-local
+    // index as a mesh face index, so cells with a wall face take the normal of an unrelated face. Used here: the
+    // normal of the nearest wall face.
+    hFace.assign(nC, 0.0); wallSpan.assign(nC, 0.0);
+    for (int c = 0; c < nC; ++c) {
+        V3 n{0, 0, 0};
+        if (nearFace[c] >= 0) { const int w = nearFace[c]; for (int d = 0; d < 3; ++d) n[d] = Sf[size_t(d) * nFaces + w] / magSf[w]; }
+        double lo = 1e300, hi = -1e300, h = 0.0;
+        const V3 cc = CC(c);
+        for (int q = cellFaceStart[c]; q < cellFaceStart[c + 1]; ++q) {
+            const int g = cellFaces[q]; const V3 fc = FC(g);
+            double dist = 0.0, s = 0.0;
+            for (int d = 0; d < 3; ++d) { dist += Sf[size_t(d) * nFaces + g] / magSf[g] * (fc[d] - cc[d]); s += n[d] * fc[d]; }
+            h = std::max(h, std::fabs(dist)); lo = std::min(lo, s); hi = std::max(hi, s);
+        }
+        hFace[c] = h; wallSpan[c] = hi - lo;
+    }
 }
 
 } // namespace gf

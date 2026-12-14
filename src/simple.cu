@@ -1,4 +1,4 @@
-// simple.cu: GPU twin of simpleFoam (v2512) + MRF + kOmegaSSTGamma. See simple.cuh.
+// simple.cu: GPU twin of simpleFoam (v2512) + MRF + kOmegaSSTGamma (and its IDDES variant). See simple.cuh.
 // Sequence and expression forms follow simpleFoam.C/UEqn.H/pEqn.H, kOmegaSSTBase::correct(),
 // kOmegaSSTGamma::correctGammaInt() and the boundary-condition update/evaluate state machine.
 #include "simple.cuh"
@@ -99,15 +99,21 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         }
         if (n != 1) throw std::runtime_error("exactly one MRF zone supported");
     }
-    // turbulenceProperties
+    // turbulenceProperties: RAS kOmegaSSTGamma, or LES kOmegaSSTGammaIDDES
     {
         Dict t = parseDictFile(caseDir + "/constant/turbulenceProperties");
-        if (t.word("simulationType") != "RAS") throw std::runtime_error("RAS only");
-        const Dict& ras = t.sub("RAS");
-        std::string model = ras.word("RASModel");
-        if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSSTGamma, got " + model);
+        const std::string sim = t.word("simulationType");
+        if (sim != "RAS" && sim != "LES") throw std::runtime_error("simulationType must be RAS or LES");
+        c.iddes = sim == "LES";
+        const Dict& ras = t.sub(sim);
+        std::string model = ras.word(c.iddes ? "LESModel" : "RASModel");
+        if (c.iddes) {
+            if (model != "kOmegaSSTGammaIDDES") throw std::runtime_error("LESModel must be kOmegaSSTGammaIDDES, got " + model);
+            if (ras.word("delta") != "IDDESDelta") throw std::runtime_error("LES delta must be IDDESDelta");
+        }
+        else if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSSTGamma, got " + model);
         c.kMin = ras.scalarOr("kMin", SMALL); c.omegaMin = ras.scalarOr("omegaMin", SMALL);
-        const Entry* ce = ras.find("kOmegaSSTGammaCoeffs");
+        const Entry* ce = ras.find(c.iddes ? "kOmegaSSTGammaIDDESCoeffs" : "kOmegaSSTGammaCoeffs");
         if (ce && ce->isDict()) {
             const Dict& d = *ce->dict;
             auto rd = [&](const char* k, double& v) { if (d.find(k)) v = d.scalar(k); };
@@ -115,11 +121,25 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             rd("gamma1", c.gamma1); rd("gamma2", c.gamma2); rd("beta1", c.beta1); rd("beta2", c.beta2); rd("betaStar", c.betaStar);
             rd("a1", c.a1); rd("b1", c.b1); rd("c1", c.c1);
             if (d.find("F3") && d.word("F3") != "no" && d.word("F3") != "false" && d.word("F3") != "off") throw std::runtime_error("F3 yes not supported");
-            if (d.find("decayControl")) { std::string w = d.word("decayControl"); c.decayControl = (w == "yes" || w == "on" || w == "true"); }
+            auto on = [&](const char* k) { const std::string w = d.word(k); return w == "yes" || w == "on" || w == "true"; };
+            if (d.find("decayControl")) c.decayControl = on("decayControl");
             if (c.decayControl) { c.kInf = d.scalar("kInf"); c.omegaInf = d.scalar("omegaInf"); }
             rd("Flength", c.Flength); rd("ca2", c.ca2); rd("ce2", c.ce2); rd("sigmaGamma", c.sigmaGamma);
             rd("CTU1", c.CTU1); rd("CTU2", c.CTU2); rd("CTU3", c.CTU3); rd("CPG1", c.CPG1); rd("CPG1lim", c.CPG1lim);
             rd("CPG2", c.CPG2); rd("CPG2lim", c.CPG2lim); rd("CPG3", c.CPG3); rd("Ck", c.Ck); rd("CSEP", c.CSEP); rd("ReThetacLim", c.ReThetacLim);
+            if (c.iddes) {
+                rd("CDESkom", c.CDESkom); rd("CDESkeps", c.CDESkeps); rd("Cdt1", c.Cdt1); rd("Cdt2", c.Cdt2);
+                rd("Cl", c.Cl); rd("Ct", c.Ct); rd("kappa", c.kappaDES);
+                if (d.find("fe")) c.fe = on("fe");
+                if (d.find("useSigma") && on("useSigma")) throw std::runtime_error("useSigma yes not supported");
+            }
+        }
+        if (c.iddes && ras.find("IDDESDeltaCoeffs")) {
+            const Dict& d = ras.sub("IDDESDeltaCoeffs");
+            c.Cw = d.scalarOr("Cw", c.Cw);
+            if (d.find("hmax") && d.word("hmax") != "maxDeltaxyz") throw std::runtime_error("IDDESDelta hmax must be maxDeltaxyz");
+            const Dict& h = d.find("maxDeltaxyzCoeffs") ? d.sub("maxDeltaxyzCoeffs") : d;
+            c.deltaCoeff = h.scalarOr("deltaCoeff", c.deltaCoeff);
         }
     }
     // fvSchemes: the twin implements exactly this set
@@ -133,6 +153,7 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         if (ddtName == "Euler") c.transient = true;
         else if (ddtName == "backward") c.transient = c.backward = true;
         else if (ddtName != "steadyState") throw std::runtime_error("unsupported ddt scheme '" + ddtName + "' (supported: steadyState, Euler, backward)");
+        if (c.iddes && !c.transient) throw std::runtime_error("kOmegaSSTGammaIDDES needs a transient ddt scheme (Euler or backward)");
         if (c.moving && !c.transient) throw std::runtime_error("a moving mesh needs a transient ddt scheme (Euler or backward)");
         // gradient schemes: Gauss linear | leastSquares | cellLimited Gauss linear 1 | cellLimited leastSquares 1
         auto gradSpec = [&](const std::string& w, const std::string& what) {
@@ -663,6 +684,7 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
     for (auto* a : {&wk1, &wk2, &wk3, &wk4}) a->alloc(size_t(nC) * 9);
     slots.alloc(cfg.transient ? 16 + size_t(cfg.nOuter) * (6 + cfg.nCorr * (cfg.nNonOrth + 1)) : 64);
     boundCount.alloc(1); boundTmp.alloc(nC);
+    if (cfg.iddes) { fdTilda.alloc(nC); fdTilda.zero(); }
     allocMeshArrays();
     phi.alloc(nF);
     readFields(caseDir + "/" + startTime);
@@ -671,6 +693,15 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
         yF.in.upload(hm.y); yF.b.upload(hm.yB);
         std::vector<int8_t> kd(nB); for (int j = 0; j < nB; ++j) kd[j] = hm.patches[hm.bfacePatch[j]].kind == PatchKind::Wall ? BC_FIXED : BC_ZEROGRAD;
         yF.hkind = kd; yF.kind.upload(kd);
+    }
+    // IDDESDelta with hmax = maxDeltaxyz (geometric per-cell constants, like the wall distance)
+    if (cfg.iddes) {
+        std::vector<double> h(nC), d(nC);
+        for (int i = 0; i < nC; ++i) {
+            h[i] = cfg.deltaCoeff * hm.hFace[i];
+            d[i] = std::min(std::max(std::max(cfg.Cw * hm.y[i], cfg.Cw * h[i]), hm.wallSpan[i]), h[i]);
+        }
+        hmax.upload(h); delta.upload(d);
     }
     // turbulence model construction: bound(k), bound(omega); validate() -> correctNut()
     bound(k, cfg.kMin); bound(omega, cfg.omegaMin);
@@ -1296,8 +1327,9 @@ void Simple::turbulence()
     // ---- omega equation
     {
         // GbyNu = min(GbyNu0, (c1/a1)*betaStar*omega*max(a1*omega, b1*F23*sqrt(S2)))
+        // (DES: omega production is not limited, kOmegaSSTDES::GbyNu)
         double* gn = GbyNu0; const double *oi = omega.in, *f23 = F23, *s2 = S2;
-        forEach(nC, [=] __device__(long c) { gn[c] = fmin(gn[c], ((s.c1 / s.a1) * s.betaStar) * oi[c] * fmax(s.a1 * oi[c], s.b1 * f23[c] * sqrt(s2[c]))); });
+        if (!cfg.iddes) forEach(nC, [=] __device__(long c) { gn[c] = fmin(gn[c], ((s.c1 / s.a1) * s.betaStar) * oi[c] * fmax(s.a1 * oi[c], s.b1 * f23[c] * sqrt(s2[c]))); });
         stage("T.GbyNu");
         Matrix& M = Momega; M.zero();
         double* wts = wk1; const double* ph = phi;
@@ -1397,11 +1429,42 @@ void Simple::turbulence()
         laplacian(M, 0, k, gMSf, -1.0, false, wk3);
         double *dg = M.diag, *src = M.source; const double *dv = divU, *Gp = G, *ki = k.in, *oi = omega.in, *gi = gam.in, *pk = Pklim;
         const double bOK = cfg.betaStar * cfg.omegaInf * cfg.kInf;
+        // k dissipation rate per unit k: betaStar*omega (RAS), sqrt(k)/lTilde (IDDES), kept in wk1
+        double* dis = wk1;
+        if (cfg.iddes) {
+            const CaseConfig c_ = cfg;
+            const double *g = tGradU, *hm_ = hmax, *dl = delta, *yi = yF.in; double* fdt_ = fdTilda;
+            forEach(nC, [=] __device__(long c) {
+                double mg2 = 0.0; for (int q = 0; q < 9; ++q) mg2 += g[size_t(q) * nC + c] * g[size_t(q) * nC + c];
+                const double y = yi[c], ky = c_.kappaDES * y;
+                const double den = fmax(sqrt(mg2), SMALL) * (ky * ky);
+                const double rdt = fmin(ni[c] / den, 10.0), rdl = fmin(nu / den, 10.0);
+                const double al = fmax(0.25 - y / hm_[c], -5.0), al2 = al * al;
+                const double fB = fmin(2.0 * exp(-9.0 * al2), 1.0);
+                const double fdt = 1.0 - tanh(pow(c_.Cdt1 * rdt, c_.Cdt2));
+                const double fd = fmax(1.0 - fdt, fB);
+                const double lRAS = sqrt(ki[c]) / (s.betaStar * oi[c]);
+                const double CDES = f1[c] * (c_.CDESkom - c_.CDESkeps) + c_.CDESkeps;
+                const double lLES = CDES * dl[c];
+                double l;
+                if (c_.fe) {
+                    const double fe1 = 2.0 * exp((al >= 0 ? -11.09 : -9.0) * al2);
+                    const double ct = c_.Ct * c_.Ct * rdt, cl = c_.Cl * c_.Cl * rdl;
+                    const double fe2 = 1.0 - fmax(tanh(ct * ct * ct), tanh(pow(cl, 10.0)));
+                    const double fe = fmax(fe1 - 1.0, 0.0) * fe2;
+                    l = fd * (1.0 + fe) * lRAS + (1.0 - fd) * lLES;
+                } else l = fd * lRAS + (1.0 - fd) * lLES;
+                fdt_[c] = fd;
+                dis[c] = sqrt(ki[c]) / fmax(l, SMALL);
+            });
+        } else {
+            forEach(nC, [=] __device__(long c) { dis[c] = s.betaStar * oi[c]; });
+        }
         forEach(nC, [=] __device__(long c) {
             const double V = mm.V[c];
             const double Pk = gi[c] * fmin(Gp[c], ((s.c1 * s.betaStar) * ki[c]) * oi[c]);
             const double x = (2.0 / 3.0) * dv[c];
-            const double eps = fmax(gi[c], 0.1) * (s.betaStar * oi[c]);
+            const double eps = fmax(gi[c], 0.1) * dis[c];
             dg[c] += V * fmax(x, 0.0) + V * eps;
             src[c] += V * Pk - V * fmin(x, 0.0) * ki[c] + V * bOK + V * pk[c];
         });
@@ -1625,6 +1688,15 @@ void Simple::write(const std::string& dir)
     out(U, "U", "volVectorField", "[0 1 -1 0 0 0 0]"); out(p, "p", "volScalarField", "[0 2 -2 0 0 0 0]");
     out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]");
     out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
+    if (cfg.iddes) {   // diagnostics (not read back): RANS weight (zero until the first step) and filter width
+        auto diag = [&](DArray<double>& a, const char* name, const char* dims) {
+            const auto v = a.download();
+            std::vector<std::vector<double>> pv;
+            for (auto& pp : hm.patches) { if (isNccPatch(pp.name)) continue; std::vector<double> b(pp.size); for (int i = 0; i < pp.size; ++i) b[i] = v[hm.owner[pp.start + i]]; pv.push_back(b); }
+            writeVolField(dir + "/" + name, name, "volScalarField", dims, 1, v, pinfo, pv);
+        };
+        diag(fdTilda, "fdTilda", "[0 0 0 0 0 0 0]"); diag(delta, "IDDESDelta", "[0 1 0 0 0 0 0]");
+    }
     // phi, as OpenFOAM writes it: restart continues from the conservative flux field.
     // Not written for a moving mesh (its coupled faces exist only at this instant).
     if (!cfg.moving) {

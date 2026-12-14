@@ -38,6 +38,10 @@ struct CaseConfig {
     // kOmegaSSTGamma coefficients
     double Flength = 100, ca2 = 0.06, ce2 = 50, sigmaGamma = 1, CTU1 = 100, CTU2 = 1000, CTU3 = 1;
     double CPG1 = 14.68, CPG1lim = 1.5, CPG2 = -7.34, CPG2lim = 3, CPG3 = 0, Ck = 1, CSEP = 1, ReThetacLim = 1100;
+    // kOmegaSSTGammaIDDES (simulationType LES): OpenFOAM v2512 kOmegaSSTIDDES + IDDESDelta on top of SST-gamma
+    bool iddes = false, fe = true;
+    double CDESkom = 0.82, CDESkeps = 0.60, Cdt1 = 20, Cdt2 = 3, Cl = 5, Ct = 1.87, kappaDES = 0.41;
+    double Cw = 0.15, deltaCoeff = 2;        // IDDESDelta, maxDeltaxyz
     // wall functions (wallFunctionCoefficients defaults)
     double Cmu = 0.09, kappa = 0.41, E = 9.8, wfBeta1 = 0.075, blendN = 2;
     // kLowReWallFunction
@@ -103,6 +107,7 @@ public:
     // turbulence intermediates (exposed for tests)
     DArray<double> divU, tGradU, tGradUb, S2, S2b, GbyNu0, G, CDk, CDkb, F1, F1b, F23, F23b;
     DArray<double> gVort, gS, gdVdy;
+    DArray<double> hmax, delta, fdTilda;     // IDDES only: max cell width, filter width, RANS weight (1 RANS, 0 LES)
 
     // operators
     void gradScalar(const FV& F, int c, GradSpec gs, double* gi, double* gb, int col, int ldc);

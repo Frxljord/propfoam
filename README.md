@@ -78,6 +78,33 @@ make build/gfrun_exact
 build/gfrun_exact CASE --iters 50 --fixed-iters
 ```
 
+## Turbulence and transition models
+
+| `constant/turbulenceProperties` | Model |
+| --- | --- |
+| `simulationType RAS; RASModel kOmegaSSTGamma;` | SST with the one-equation intermittency model (Menter et al. 2015) |
+| `simulationType LES; LESModel kOmegaSSTGammaIDDES;` | The same transition model in SST-IDDES (transient only) |
+
+```
+simulationType  LES;
+LES
+{
+    LESModel        kOmegaSSTGammaIDDES;
+    delta           IDDESDelta;
+    turbulence      on;
+    IDDESDeltaCoeffs { hmax maxDeltaxyz; }          // optional: Cw, deltaCoeff
+    // kOmegaSSTGammaIDDESCoeffs { ... }             // SST, gamma and IDDES coefficients, OpenFOAM names
+}
+```
+
+The fields are those of the RAS model (`k`, `omega`, `nut`, `gammaInt`), so a RAS result can be used as the initial condition. Written fields also include `fdTilda` (1: RANS, 0: LES) and `IDDESDelta`.
+
+**Formulation.** OpenFOAM v2512 `kOmegaSSTIDDES` with `IDDESDelta`. The k production is `gammaInt*Pk + Pk_lim` and the k dissipation is `max(gammaInt, 0.1)*k^1.5/lTilde`. `useSigma` is not supported.
+
+**Reference.** The same model was built as an OpenFOAM library for comparison (the library and the test-case generator are not part of this repository). On a 10,368-cell sliding-mesh case, fields agree to about 1e-8 relative in the default setup. One difference is deliberate: OpenFOAM v2512 gives cells with a wall face the wall normal of an unrelated face, which changes `delta` there. It matters only where such cells are not in RANS mode (up to 0.3% in `k` in one test).
+
+**Before using it for LES.** `div(phi,U)` supports only `linearUpwind`, which is dissipative for resolved turbulence. The model has been checked against OpenFOAM, not validated against experiment or DNS.
+
 ## Acoustics (Farassat 1A)
 
 `gfrun` can predict observer noise while it runs. It uses impermeable F1A on a wall patch, including the surface-normal-rate term `p dn/dt` of "Modified Formulation 1A" ([arXiv:2606.07081](https://arxiv.org/abs/2606.07081), Eq. 11): the whole vector `p n` is differentiated in time.
