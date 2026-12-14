@@ -158,7 +158,7 @@ The fields are those of the RAS model (`k`, `omega`, `nut`, `gammaInt`), so a RA
 
 **Reference.** The same model was built as an OpenFOAM library for comparison (the library and the test-case generator are not part of this repository). On a 10,368-cell sliding-mesh case, fields agree to about 1e-8 relative in the default setup. One difference is deliberate: OpenFOAM v2512 gives cells with a wall face the wall normal of an unrelated face, which changes `delta` there. It matters only where such cells are not in RANS mode (up to 0.3% in `k` in one test).
 
-**Before using it for LES.** `div(phi,U)` supports only `linearUpwind`, which is dissipative for resolved turbulence. The model has been checked against OpenFOAM, not validated against experiment or DNS.
+**Before using it for LES.** `div(phi,U)` supports `linearUpwind`, which is dissipative for resolved turbulence, and the less dissipative `LUST` (`bounded Gauss LUST grad(U)`, 75% linear and 25% linear-upwind). The model has been checked against OpenFOAM, not validated against experiment or DNS.
 
 ## Acoustics (Farassat 1A)
 

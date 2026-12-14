@@ -179,7 +179,9 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             bounded = got.rfind("bounded ", 0) == 0;
             return bounded ? got.substr(8) : got;
         };
-        if (conv("div(phi,U)", c.boundedU) != "Gauss linearUpwind grad(U)") throw std::runtime_error("div(phi,U) must be [bounded] Gauss linearUpwind grad(U)");
+        const std::string divU = conv("div(phi,U)", c.boundedU);
+        if (divU == "Gauss LUST grad(U)") c.lustU = true;
+        else if (divU != "Gauss linearUpwind grad(U)") throw std::runtime_error("unsupported scheme divSchemes/div(phi,U): '" + divU + "' (supported: 'bounded Gauss linearUpwind grad(U)', 'bounded Gauss LUST grad(U)')");
         // k / omega convection: first-order upwind (default) or second-order linearUpwind with the default (unlimited Gauss linear) gradient
         auto convScheme = [&](const char* key, const char* grad, bool& linearUp, bool& bounded) {
             const std::string got = conv(key, bounded);
@@ -784,10 +786,12 @@ void Simple::momentumAndPressure()
     stage("S.gradU");
     TSTAGE("U.grad");
     Matrix& M = MU; M.zero();
-    // fvm::div(phi, U): bounded Gauss linearUpwind grad(U)
+    // fvm::div(phi, U): bounded Gauss linearUpwind grad(U), or LUST = 0.75 linear + 0.25 linearUpwind
+    // (implicit weights and explicit correction blended alike)
     {
         double* wts = wk1; const double* ph = phi;
-        forEach(nI, [=] __device__(long f) { wts[f] = ph[f] >= 0 ? 1.0 : 0.0; });
+        const double blendLin = cfg.lustU ? 0.75 : 0.0, blendLU = 1.0 - blendLin;
+        forEach(nI, [=] __device__(long f) { wts[f] = blendLin * mm.w[f] + blendLU * (ph[f] >= 0 ? 1.0 : 0.0); });
         convectionUpwind(M, U, wts);
         // explicit correction: source -= V*surfaceIntegrate(phi*((Cf - C_up) & grad(U)_up))
         double* fc = fTmp; const double* g = gradU;
@@ -797,7 +801,7 @@ void Simple::momentumAndPressure()
             const double d0 = mm.cfc(0, f) - mm.cc(0, cu), d1 = mm.cfc(1, f) - mm.cc(1, cu), d2 = mm.cfc(2, f) - mm.cc(2, cu);
             for (int c = 0; c < 3; ++c) {
                 const double corr = d0 * g[size_t(T9(0, c)) * nC + cu] + d1 * g[size_t(T9(1, c)) * nC + cu] + d2 * g[size_t(T9(2, c)) * nC + cu];
-                fc[c * mm.nF + f] = ph[f] * corr;
+                fc[c * mm.nF + f] = ph[f] * (blendLU * corr);
             }
         });
         double* src = M.source;
