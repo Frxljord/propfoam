@@ -177,7 +177,7 @@ Steady SIMPLEC (`consistent yes`) run of a two-bladed propeller: 1,987,052 cells
 
 ![Thrust and torque against iteration](docs/benchmark/forces.png)
 
-The plots show the OpenFOAM-order smoother and leave out the first 500 iterations of the forces. The coloured runs end at the same values, as the table shows.
+The plots show 3,000 iterations of each run that reached the state with both blade tips low: the end of the two AMGX runs, and Chebyshev restarted from the AMGX solution for this comparison. The table lists the 10,000-iteration runs from the initial fields, where OpenFOAM and Chebyshev ended with one blade tip in a higher-thrust state, worth about 0.1 N. That accounts for the thrust differences; they are not a measure of solver accuracy.
 
 | Solver | Thrust [N] | vs OpenFOAM | Torque [N m] | vs OpenFOAM |
 | --- | ---: | ---: | ---: | ---: |
@@ -191,23 +191,15 @@ Mean ± standard deviation over iterations 8,001-10,000.
 
 ![Initial residuals against iteration](docs/benchmark/residuals.png)
 
-Residuals are 100-iteration rolling medians. They level off early in every run while the forces keep moving, so a flat residual does not by itself mean settled forces here. AMGX follows OpenFOAM's thrust between about iterations 4,000 and 6,000, then settles lower.
+Residuals are 100-iteration rolling medians. A flat residual does not by itself mean settled forces here: in the full runs the forces kept moving long after the residuals levelled off.
 
 ### Noise
 
-Overall sound pressure level (dB re 20 µPa) at 1.88 m, from the final blade pressure of each run. Elevation is measured from the rotor plane, positive towards +z. The OpenFOAM column applies the same F1A code to OpenFOAM's solution.
+Overall sound pressure level (dB re 20 µPa) at 1.88 m, computed from the final blade pressure. Elevation is measured from the rotor plane (0°, horizontal), positive towards +z.
 
-| Elevation | OpenFOAM | AMGX | AMGX, coloured | Chebyshev | Chebyshev, coloured |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| +80° | 36.4 | 32.5 | 32.7 | 37.6 | 37.0 |
-| +60° | 51.5 | 50.8 | 50.8 | 51.8 | 51.7 |
-| +40° | 58.5 | 58.2 | 58.2 | 58.6 | 58.6 |
-| +20° | 62.5 | 62.4 | 62.4 | 62.6 | 62.6 |
-| 0° | 64.8 | 64.8 | 64.8 | 64.8 | 64.8 |
-| -20° | 65.1 | 65.2 | 65.2 | 65.2 | 65.2 |
-| -40° | 62.9 | 62.9 | 62.9 | 62.9 | 62.9 |
-| -60° | 56.3 | 56.3 | 56.3 | 56.4 | 56.4 |
-| -80° | 38.5 | 38.4 | 38.4 | 38.5 | 38.5 |
+![Overall sound pressure level against elevation](docs/benchmark/noise.png)
+
+The plot shows the runs in the state with both blade tips low: the two AMGX runs, and Chebyshev restarted from the AMGX solution. Their levels agree within 0.2 dB.
 
 On the axis (±90°) the signal is zero, as expected for steady loading. Computing the noise took 10 s per run (19 observers, 4 revolutions, 3,600 samples per revolution).
 
