@@ -8,7 +8,7 @@
 //   mesh flux      the rigid-rotation swept volume of the rotor face, shared out by overlap; the wall faces take
 //                  the remainder, so every cell keeps its volume exactly (geometric conservation law)
 // All other faces are a rigid rotation or stationary, so no face outside the interface is corrected.
-#include "ncc.hpp"
+#include "mover.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,81 +20,8 @@
 namespace gf {
 
 namespace {
-const double PI = std::acos(-1.0);
-inline V3 sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
-inline V3 add(const V3& a, const V3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
-inline V3 mul(double s, const V3& a) { return {s * a[0], s * a[1], s * a[2]}; }
-inline double dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-inline V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
-inline double mag(const V3& a) { return std::sqrt(dot(a, a)); }
 inline V3 at(const std::vector<double>& v, int n, int i) { return {v[i], v[n + i], v[2 * n + i]}; }
-
-struct P2 { double u, v; };
-inline double orient(const P2& a, const P2& b, const P2& c) { return (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u); }
-
-// area and first moments of the intersection of two triangles (a clipped by b)
-void clipTriangles(const P2* a, const P2* b, double sign, double& area, double& mu, double& mv)
-{
-    P2 poly[8], next[8]; int n = 3;
-    for (int i = 0; i < 3; ++i) poly[i] = a[i];
-    const double ob = orient(b[0], b[1], b[2]);
-    if (ob == 0) return;
-    const double s = ob > 0 ? 1.0 : -1.0;
-    for (int e = 0; e < 3 && n; ++e) {
-        const P2 &p = b[e], &q = b[(e + 1) % 3];
-        int m = 0;
-        for (int i = 0; i < n; ++i) {
-            const P2 &x = poly[i], &y = poly[(i + 1) % n];
-            const double dx = s * orient(p, q, x), dy = s * orient(p, q, y);
-            if (dx >= 0) next[m++] = x;
-            if ((dx >= 0) != (dy >= 0)) { const double t = dx / (dx - dy); next[m++] = {x.u + t * (y.u - x.u), x.v + t * (y.v - x.v)}; }
-        }
-        n = m;
-        for (int i = 0; i < n; ++i) poly[i] = next[i];
-    }
-    for (int i = 1; i + 1 < n; ++i) {
-        const double t = 0.5 * std::fabs(orient(poly[0], poly[i], poly[i + 1])) * sign;
-        area += t;
-        mu += t * (poly[0].u + poly[i].u + poly[i + 1].u) / 3;
-        mv += t * (poly[0].v + poly[i].v + poly[i + 1].v) / 3;
-    }
-}
-
-struct Face2 {
-    int face, cell;           // base face, the cell on this side
-    V3 S, Cf;                 // area vector out of that cell, centre (relative to the origin)
-    double swept = 0;         // rigid-rotation swept volume per step along S (rotor side)
-    int surf;                 // 0 / 1: end disks, 2: cylinder
-    int n = 0; P2 p[8];       // polygon: (x, y) on a disk, (theta, z) on the cylinder
-    double area = 0;          // signed area in clipping coordinates
-};
 } // namespace
-
-struct Mover {
-    std::vector<Face2> stator, rotor;
-    double R = 0, zLo = 0, zHi = 0, omegaSign = 1;
-    static constexpr int ND = 256, NT = 180, NZ = 128;
-    std::vector<int> bins[3];                  // stator faces per bin (CSR per surface)
-    std::vector<int> start[3];
-
-    void range(const Face2& f, double dTheta, int& i0, int& i1, int& j0, int& j1) const
-    {
-        double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
-        for (int k = 0; k < f.n; ++k) {
-            const double q[2] = {f.p[k].u + (f.surf == 2 ? dTheta : 0), f.p[k].v};
-            for (int d = 0; d < 2; ++d) { lo[d] = std::min(lo[d], q[d]); hi[d] = std::max(hi[d], q[d]); }
-        }
-        if (f.surf == 2) {
-            i0 = int(std::floor(lo[0] / (2 * PI) * NT)); i1 = int(std::floor(hi[0] / (2 * PI) * NT));
-            if (i1 - i0 >= NT) i1 = i0 + NT - 1;
-            auto z = [&](double v) { return std::clamp(int((v - zLo) / (zHi - zLo) * NZ), 0, NZ - 1); };
-            j0 = z(lo[1]); j1 = z(hi[1]);
-        } else {
-            auto x = [&](double v) { return std::clamp(int((v + 1.01 * R) / (2.02 * R) * ND), 0, ND - 1); };
-            i0 = x(lo[0]); i1 = x(hi[0]); j0 = x(lo[1]); j1 = x(hi[1]);
-        }
-    }
-};
 
 void SlidingMesh::initMover(double degPerStep)
 {
@@ -183,7 +110,7 @@ void SlidingMesh::initMover(double degPerStep)
         for (int q = 0; q < int(m->stator.size()); ++q) {
             const Face2& F = m->stator[q];
             if (F.surf != surf) continue;
-            int i0, i1, j0, j1; m->range(F, 0, i0, i1, j0, j1);
+            int i0, i1, j0, j1; m->range(F, i0, i1, j0, j1);
             for (int i = i0; i <= i1; ++i) for (int j = j0; j <= j1; ++j)
                 cell[size_t((i % ni + ni) % ni) * nj + j].push_back(q);
         }
@@ -217,14 +144,9 @@ NccPosition SlidingMesh::computePosition(int file) const
     std::vector<int> seen(nSide, -1), cand;
 
     for (int r = 0; r < nSide; ++r) {
-        Face2 F = m.rotor[r];
-        if (F.surf == 2) for (int k = 0; k < F.n; ++k) F.p[k].u += turn;
-        else {
-            const double c = std::cos(turn), s = std::sin(turn);
-            for (int k = 0; k < F.n; ++k) F.p[k] = {c * F.p[k].u - s * F.p[k].v, s * F.p[k].u + c * F.p[k].v};
-        }
+        const Face2 F = turnFace(m.rotor[r], turn, std::cos(turn), std::sin(turn));
         const int ni = F.surf == 2 ? Mover::NT : Mover::ND, nj = F.surf == 2 ? Mover::NZ : Mover::ND;
-        int i0, i1, j0, j1; m.range(F, 0, i0, i1, j0, j1);
+        int i0, i1, j0, j1; m.range(F, i0, i1, j0, j1);
         cand.clear();
         for (int i = i0; i <= i1; ++i) for (int j = j0; j <= j1; ++j) {
             const size_t c = size_t((i % ni + ni) % ni) * nj + j;
@@ -237,38 +159,10 @@ NccPosition SlidingMesh::computePosition(int file) const
         const V3 turned = rotate(m.rotor[r].S, angle, true);
         for (int s : cand) {
             const Face2& G = m.stator[s];
-            // on the cylinder bring the rotor face to the same turn of theta as the stator face
-            const double shift = F.surf == 2 ? 2 * PI * std::round((G.p[0].u - F.p[0].u) / (2 * PI)) : 0.0;
             P2 a[8];
-            for (int k = 0; k < F.n; ++k) a[k] = {F.p[k].u + shift, F.p[k].v};
-            double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300}, glo[2] = {1e300, 1e300}, ghi[2] = {-1e300, -1e300};
-            for (int k = 0; k < F.n; ++k) { lo[0] = std::min(lo[0], a[k].u); hi[0] = std::max(hi[0], a[k].u); lo[1] = std::min(lo[1], a[k].v); hi[1] = std::max(hi[1], a[k].v); }
-            for (int k = 0; k < G.n; ++k) { glo[0] = std::min(glo[0], G.p[k].u); ghi[0] = std::max(ghi[0], G.p[k].u); glo[1] = std::min(glo[1], G.p[k].v); ghi[1] = std::max(ghi[1], G.p[k].v); }
-            if (lo[0] >= ghi[0] || hi[0] <= glo[0] || lo[1] >= ghi[1] || hi[1] <= glo[1]) continue;
-            // fan triangles with their orientation signs: exact for any simple polygon
-            double area = 0, mu = 0, mv = 0;
-            for (int i = 1; i + 1 < F.n; ++i) {
-                const P2 ta[3] = {a[0], a[i], a[i + 1]};
-                const double sa = orient(ta[0], ta[1], ta[2]) * F.area >= 0 ? 1.0 : -1.0;
-                for (int j = 1; j + 1 < G.n; ++j) {
-                    const P2 tb[3] = {G.p[0], G.p[j], G.p[j + 1]};
-                    const double sb = orient(tb[0], tb[1], tb[2]) * G.area >= 0 ? 1.0 : -1.0;
-                    clipTriangles(ta, tb, sa * sb, area, mu, mv);
-                }
-            }
-            const double fa = std::fabs(F.area), ga = std::fabs(G.area);
-            if (!(area > 1e-9 * std::min(fa, ga))) continue;
-            const double cu = mu / area, cv = mv / area;
-            // area vector out of the rotor: the overlapped share of both faces' own area vectors, so that faces
-            // which coincide leave nothing over
-            const V3 S = sub(mul(0.5 * area / fa, turned), mul(0.5 * area / ga, G.S));
+            V3 S, centre; double flux;
+            if (!overlapFaces(a, F, G, turned, S, centre, flux)) continue;
             const V3 normal = mul(1.0 / mag(S), S);
-            V3 centre;
-            if (F.surf == 2) {
-                const double rad = std::hypot(G.Cf[0], G.Cf[1]);
-                centre = {rad * std::cos(cu), rad * std::sin(cu), cv};
-            } else centre = {cu, cv, G.Cf[2]};
-            const double flux = F.swept * area / fa;
             sumR[r] = add(sumR[r], S); sumS[s] = add(sumS[s], S);
             sweptR[r] += flux; sweptS[s] += flux;
 

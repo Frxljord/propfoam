@@ -1,6 +1,8 @@
 // gfrun: run GPU CFD with FP64 AMGX pressure by default.
 // usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]
 //        [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]   (rotating cases)
+//        [--mover precompute|online|background]   mesh positions: all at startup (default), or computed on the
+//        GPU each step, blocking or one step ahead of the solver
 //        [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]
 // Optional --probe-cell ID writes per-iteration cell values to OUT/probe.csv.
 // --p-backend amgx|exact|chebyshev; --amgx-config CONFIG overrides the bundled config.
@@ -22,13 +24,14 @@ using namespace gf;
 
 int main(int argc, char** argv)
 {
-    if (argc < 2 || std::string(argv[1]) == "--help") { std::fprintf(stderr, "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n"); return argc < 2 ? 2 : 0; }
+    if (argc < 2 || std::string(argv[1]) == "--help") { std::fprintf(stderr, "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n"); return argc < 2 ? 2 : 0; }
     std::string cs = argv[1], start = "0", writeDir, outDir; int iters = -1, forceEvery = 10; bool timing = false, quiet = false, coloured = false;
     std::string pSmoother; int chebyDegree = -1; double chebyRatio = -1;
     bool fixedIters = false; int probeCell = -1;
     std::string amgxConfig, pBackend;
     double degPerStep = 0; bool forcePre = false; std::string nccImage = "microfluidica/openfoam:13";
     AcousticOptions acoustic;
+    std::string moverName = "precompute";
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--observer") {
@@ -67,6 +70,7 @@ int main(int argc, char** argv)
         else if (a == "--fixed-iters") fixedIters = true;
         else if (a == "--deg-per-step") { if (i + 1 >= argc) { std::fprintf(stderr,"missing value for --deg-per-step\n"); return 2; } degPerStep = std::stod(argv[++i]); }
         else if (a == "--preprocess-again") forcePre = true;
+        else if (a == "--mover") { if (i + 1 >= argc) { std::fprintf(stderr,"missing value for --mover\n"); return 2; } moverName = argv[++i]; }
         else if (a == "--of13-image") { if (i + 1 >= argc) return 2; nccImage = argv[++i]; }
         else if (a == "--p-backend") {
             if (i + 1 >= argc) { std::fprintf(stderr,"missing pressure backend\n"); return 2; }
@@ -77,6 +81,7 @@ int main(int argc, char** argv)
             amgxConfig = argv[++i];
         }
     }
+    if (moverName != "precompute" && moverName != "online" && moverName != "background") { std::fprintf(stderr,"unknown --mover: %s\n",moverName.c_str()); return 2; }
     // Preserve explicit native-smoother experiments when the default changes.
     if (pBackend.empty()) {
         if (!amgxConfig.empty()) pBackend = "amgx";
@@ -182,6 +187,8 @@ int main(int argc, char** argv)
 #endif
     S.ofs.coloured = coloured;
     if (cfg.moving) {
+        S.moverMode = moverName == "online" ? Simple::MoverMode::Online : moverName == "background" ? Simple::MoverMode::Background : Simple::MoverMode::Precompute;
+        if (!S.gpuMotionPossible() && moverName != "precompute") { std::fprintf(stderr, "--mover %s needs GPU mesh motion (--p-backend amgx)\n", moverName.c_str()); return 2; }
         if (S.gpuMotionPossible()) S.prepareGpuMotion();
         else std::printf("mesh motion on the CPU: GPU motion needs --p-backend amgx (the native GAMG solvers agglomerate on the host)\n");
     }
@@ -267,6 +274,7 @@ int main(int argc, char** argv)
     const double tRun = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("done: %d iterations in %.2f s (%.2f ms/iter)%s\n", done, tRun, 1e3 * tRun / done, conv ? " [converged]" : "");
     if (cfg.moving) std::printf("mesh motion: %.2f ms/step; NCC %d coupled faces, uncovered %.3g%%\n", 1e3 * S.motionSeconds / done, sliding.stats.nCouples, 100 * sliding.stats.uncovered);
+    S.moverReport();
     if (timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
     if (!writeDir.empty()) { S.write(writeDir); std::printf("fields written to %s\n", writeDir.c_str()); }
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }

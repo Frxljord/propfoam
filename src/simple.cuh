@@ -142,6 +142,11 @@ public:
     DArray<int> faceBase, faceBaseOld, faceWhere;   // base-mesh face of every current face (-1: interface)
     DArray<double> UfOld, UfOld0;
     DArray<int8_t> movingWall;
+    // Precompute: every position at startup. Online: on the device when its step needs it.
+    // Background: on the device, one step ahead, while the solver runs.
+    enum class MoverMode { Precompute, Online, Background };
+    MoverMode moverMode = MoverMode::Precompute;
+    void moverReport() const;
     bool gpuMotionPossible() const;
     void prepareGpuMotion();
     void assembleOnGpu();

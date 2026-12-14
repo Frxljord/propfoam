@@ -2,6 +2,7 @@
 // compact bundle in device memory (coupled faces, interface boundary faces, corrected faces, level ordering of
 // the Gauss-Seidel sweeps). Each time step the mesh and all addressing are assembled from the static base mesh
 // and one bundle by device kernels: no files, no host mesh, no host-device transfer of mesh data.
+#include "gpumover.cuh"
 #include "simple.cuh"
 
 #include <thrust/execution_policy.h>
@@ -11,18 +12,6 @@
 #include <cmath>
 
 namespace gf {
-
-// The part of a face's geometry that cannot be recomputed. With gpufoam's own mover the weights, delta
-// coefficients and correction vectors follow from this and the cell centres, on the device.
-struct FaceCore { double S[3], C[3], swept; };
-
-struct GpuPosition {
-    DArray<int> cSlot, cOwn, cNei, bCell, corrSlot, fwd, bwd;
-    DArray<FaceGeo> cGeo, bGeo, corrGeo;
-    DArray<FaceCore> cCore, bCore;                 // instead of cGeo, bGeo
-    std::vector<int> fwdStart, bwdStart;
-    double uncovered = 0;
-};
 
 // the same in host memory, for caches too large for the device: uploaded when its step comes
 struct HostPosition {
@@ -57,6 +46,7 @@ struct GpuMotion {
     std::vector<GpuPosition> pos;                  // file 1..nStored, all resident on the device ...
     std::vector<HostPosition> host;                // ... or, if they do not fit, in host memory
     GpuPosition current;                           // the streamed position
+    std::unique_ptr<GpuMover> mover;               // ... or computed on the device step by step
     bool stream = false;
     bool derive = false;                           // positions hold FaceCore; the rest is recomputed
     int nReg = 0, nBold = 0, nBaseI = 0, nBaseF = 0;
@@ -165,7 +155,9 @@ void Simple::prepareGpuMotion()
     auto g = std::make_shared<GpuMotion>();
     g->nReg = int(s.regular().size()); g->nBold = b.nBFaces(); g->nBaseI = b.nInternalFaces; g->nBaseF = b.nFaces;
     const int nC = b.nCells, nPos = s.nStored(), nReg = g->nReg;
-    std::printf("GPU motion: precomputing %d mesh positions into GPU memory\n", nPos);
+    const bool online = moverMode != MoverMode::Precompute;
+    if (online && !s.ownMover()) throw std::runtime_error("--mover online/background needs gpufoam's own mover (unset GF_OF13_MOVER)");
+    if (!online) std::printf("GPU motion: precomputing %d mesh positions into GPU memory\n", nPos);
     std::fflush(stdout);
     size_t freeBefore, total; CK(cudaMemGetInfo(&freeBefore, &total));
     g->regular.upload(s.regular()); g->own.upload(b.owner); g->nei.upload(b.neighbour);
@@ -184,7 +176,7 @@ void Simple::prepareGpuMotion()
     g->derive = s.ownMover() && !std::getenv("GF_STORE_DERIVED");
     if (g->derive) std::printf("GPU motion: weights, delta coefficients and correction vectors are recomputed on the GPU\n");
     const int batch = 24;
-    for (int first = 0; first < nPos; first += batch) {
+    for (int first = 0; !online && first < nPos; first += batch) {
         const int n = std::min(batch, nPos - first);
         std::vector<NccPosition> P(n);
         std::vector<std::vector<int>> fwd(n), bwd(n), fs(n), bs(n);
@@ -234,6 +226,15 @@ void Simple::prepareGpuMotion()
         std::printf("GPU motion: position %d/%d loaded\n", first + n, nPos);
         std::fflush(stdout);
     }
+    if (online) {
+        g->mover = std::make_unique<GpuMover>(s, coloured);
+        g->mover->prime(s.fileOf(position + 1), g->current);
+        if (int(g->current.bCell.n) != m.nB - g->nBold) throw std::runtime_error("NCC: number of interface boundary faces changed between positions");
+        const bool background = moverMode == MoverMode::Background;
+        if (background) g->mover->start(s.fileOf(position + 1));
+        std::printf("GPU motion: mesh positions computed on the GPU during the run, %s\n",
+                    background ? "in the background, one step ahead" : "each when its step needs it");
+    }
     CK(cudaDeviceSynchronize());
     size_t freeAfter; CK(cudaMemGetInfo(&freeAfter, &total));
     gpu = g;
@@ -248,8 +249,12 @@ void Simple::assembleOnGpu()
     const int file = sliding->fileOf(position);
     motionTimer.start();
     if (g.stream) g.host[file - 1].upload(g.current);   // the previous step's kernels have finished (synchronised below)
-    motionTimer.lap("upload position");
-    GpuPosition& P = g.stream ? g.current : g.pos[file - 1];
+    if (g.mover) {
+        if (moverMode == MoverMode::Background) g.mover->take(file, g.current);
+        else g.mover->compute(file, g.current);
+    }
+    motionTimer.lap(g.mover ? "mover" : "upload position");
+    GpuPosition& P = g.stream || g.mover ? g.current : g.pos[file - 1];
     const int nC = m.nC, nB = m.nB, nReg = g.nReg, nBold = g.nBold, nBaseI = g.nBaseI, nBaseF = g.nBaseF;
     const int nCp = int(P.cSlot.n), nI = nReg + nCp, nF = nI + nB;
     DeviceMesh& d = dmesh;
@@ -420,6 +425,19 @@ void Simple::assembleOnGpu()
     sliding->stats.nCouples = nCp; sliding->stats.uncovered = P.uncovered;
     motionTimer.lap("solver objects");
     if (std::getenv("GF_MOTION_CHECK")) checkGpuMesh();
+    // everything has been copied out of g.current: the next position can be computed while this step is solved
+    if (g.mover && moverMode == MoverMode::Background) g.mover->start(sliding->fileOf(position + 1));
+}
+
+void Simple::moverReport() const
+{
+    if (!gpu || !gpu->mover || !gpu->mover->computed) return;
+    const GpuMover& g = *gpu->mover;
+    const double n = double(g.computed);
+    std::printf("GPU mover: %.2f ms per position (interface geometry %.2f, sweep order %.2f)",
+                1e3 * g.computeSeconds / n, 1e3 * g.geometrySeconds / n, 1e3 * g.orderSeconds / n);
+    if (moverMode == MoverMode::Background) std::printf("; solver waited %.2f ms per step for it", 1e3 * g.waitSeconds / n);
+    std::printf("\n");
 }
 
 // compare the device assembly with the host construction of the same position

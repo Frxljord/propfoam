@@ -17,7 +17,7 @@ build/%.o: src/%.cpp src/*.hpp
 build/test_mesh: tests/test_mesh.cpp $(HOST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-CU_SRC := src/linsolve.cu src/ldu.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/motion.cu src/f1a.cu src/acoustics.cu
+CU_SRC := src/linsolve.cu src/ldu.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
 CU_OBJ := $(CU_SRC:src/%.cu=build/%.o)
 build/%.o: src/%.cu src/*.cuh src/*.hpp src/*.h
 	@mkdir -p build
@@ -85,3 +85,7 @@ test_acoustics: build/libgff1a.so build/gfrun_exact
 	$(FA_PYTHON) tests/test_f1a.py
 	$(FA_PYTHON) tests/test_f1a_exact.py
 	$(FA_PYTHON) tests/test_acoustics_insitu.py
+
+# Device mover against the host mover on a sliding-mesh case: build/test_gpumover CASE
+build/test_gpumover: tests/test_gpumover.cu build/libgf.a
+	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
