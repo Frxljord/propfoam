@@ -71,7 +71,8 @@ struct Mesh {
 
     Periodic periodic;
 
-    void read(const std::string& caseDir, const std::string& zoneName);
+    // zoneName empty: no rotating zone. wallDistance false: y, yB and nearWallY stay zero (potential flow).
+    void read(const std::string& caseDir, const std::string& zoneName, bool wallDistance = true);
     // couple the patches named by a rotational entry of system/createNonConformalCouplesDict, if there is one
     void couplePeriodic(const std::string& caseDir);
     void computeGeometry();

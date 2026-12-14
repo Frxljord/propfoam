@@ -9,7 +9,7 @@ LDCUDA := -L$(CUDA)/lib -Xlinker -rpath=$(CUDA)/lib -lgomp
 HOST_SRC := src/foam_io.cpp src/mesh.cpp src/periodic.cpp src/ncc.cpp src/mover.cpp
 HOST_OBJ := $(HOST_SRC:src/%.cpp=build/%.o)
 
-all: build/test_mesh build/libgf.a build/gfrun
+all: build/test_mesh build/libgf.a build/gfrun build/gfpotential
 
 build/%.o: src/%.cpp src/*.hpp
 	@mkdir -p build
@@ -18,7 +18,7 @@ build/%.o: src/%.cpp src/*.hpp
 build/test_mesh: tests/test_mesh.cpp $(HOST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-CU_SRC := src/linsolve.cu src/ldu.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
+CU_SRC := src/linsolve.cu src/ldu.cu src/fvops.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/potential.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
 CU_OBJ := $(CU_SRC:src/%.cu=build/%.o)
 build/%.o: src/%.cu src/*.cuh src/*.hpp src/*.h
 	@mkdir -p build
@@ -37,6 +37,13 @@ build/gfrun: tests/gfrun.cu src/amgx_pressure.cuh configs/amgx_pressure_fp64.jso
 	$(NVCC) $(NVFLAGS) -DGF_AMGX -DGF_DEFAULT_AMGX -I$(AMGX)/include $< build/libgf.a -o $@ $(AMGX_LINK)
 
 build/gfrun_exact: tests/gfrun.cu build/libgf.a Makefile
+	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
+
+# potentialFoam twin (initialisation of steady cases), with AMGX; gfpotential_exact: native solvers only
+build/gfpotential: tests/gfpotential.cu src/amgx_pressure.cuh configs/amgx_pressure_fp64.json build/libgf.a Makefile
+	$(NVCC) $(NVFLAGS) -DGF_AMGX -I$(AMGX)/include $< build/libgf.a -o $@ $(AMGX_LINK)
+
+build/gfpotential_exact: tests/gfpotential.cu build/libgf.a Makefile
 	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
 
 build/test_solvers: tests/test_solvers.cu build/libgf.a
