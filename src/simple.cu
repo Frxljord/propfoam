@@ -1689,10 +1689,11 @@ void Simple::write(const std::string& dir)
     out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]");
     out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
     if (cfg.iddes) {   // diagnostics (not read back): RANS weight (zero until the first step) and filter width
+        // boundary faces are last in hm.owner; on a moving mesh pp.start follows the device numbering, hm.owner does not
         auto diag = [&](DArray<double>& a, const char* name, const char* dims) {
             const auto v = a.download();
             std::vector<std::vector<double>> pv;
-            for (auto& pp : hm.patches) { if (isNccPatch(pp.name)) continue; std::vector<double> b(pp.size); for (int i = 0; i < pp.size; ++i) b[i] = v[hm.owner[pp.start + i]]; pv.push_back(b); }
+            for (auto& pp : hm.patches) { if (isNccPatch(pp.name)) continue; std::vector<double> b(pp.size); for (int i = 0; i < pp.size; ++i) b[i] = v[hm.owner[hm.owner.size() - m.nB + pp.bstart + i]]; pv.push_back(b); }
             writeVolField(dir + "/" + name, name, "volScalarField", dims, 1, v, pinfo, pv);
         };
         diag(fdTilda, "fdTilda", "[0 0 0 0 0 0 0]"); diag(delta, "IDDESDelta", "[0 1 0 0 0 0 0]");
