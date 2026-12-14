@@ -22,7 +22,7 @@ int Mesh::patchID(const std::string& n) const
     return -1;
 }
 
-void Mesh::read(const std::string& caseDir, const std::string& zoneName)
+void Mesh::read(const std::string& caseDir, const std::string& zoneName, bool wallDistance)
 {
     const std::string pm = caseDir + "/constant/polyMesh/";
     points = readPointField(pm + "points");
@@ -54,9 +54,10 @@ void Mesh::read(const std::string& caseDir, const std::string& zoneName)
 
     computeGeometry();
     buildAddressing();
-    auto zones = readCellZones(pm + "cellZones");
-    setMRF(zoneName, zones);
-    computeWallDistance();
+    if (zoneName.empty()) { zoneCell.assign(nCells, 0); mrfFace.assign(nFaces, 0); }
+    else setMRF(zoneName, readCellZones(pm + "cellZones"));
+    if (wallDistance) computeWallDistance();
+    else { y.assign(nCells, 0); yB.assign(nBFaces(), 0); nearWallY.assign(nBFaces(), 0); }
 }
 
 // primitiveMeshTools::makeFaceCentresAndAreas / makeCellCentresAndVols, basicFvGeometryScheme
