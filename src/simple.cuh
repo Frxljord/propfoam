@@ -177,6 +177,7 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void stage(const char* name) { if (hook) hook(name); }
     LinearSolver ls;
     OFSolvers ofs;
+    DArray<double> perUp, perLo;              // periodic solve coefficients
     DArray<double> csrVal, dTmp, bTmp, xTmp, wk1, wk2, wk3, wk4, sTmp, fTmp, fTmp2, fTmp3;
 };
 

@@ -120,6 +120,7 @@ int main(int argc, char** argv)
     auto T0 = std::chrono::steady_clock::now();
     CaseConfig cfg = readCaseConfig(cs);
     Mesh hm; hm.read(cs, cfg.zone);
+    if (cfg.moving && hm.periodic.on) { std::fprintf(stderr, "periodic half domain: moving meshes are not supported (MRF only)\n"); return 2; }
     SlidingMesh sliding;
     const double t_start = std::stod(start);
     long startPosition = 0;
@@ -275,6 +276,12 @@ int main(int argc, char** argv)
     std::printf("done: %d iterations in %.2f s (%.2f ms/iter)%s\n", done, tRun, 1e3 * tRun / done, conv ? " [converged]" : "");
     if (cfg.moving) std::printf("mesh motion: %.2f ms/step; NCC %d coupled faces, uncovered %.3g%%\n", 1e3 * S.motionSeconds / done, sliding.stats.nCouples, 100 * sliding.stats.uncovered);
     S.moverReport();
+    if (hm.periodic.on) {   // forces.csv holds the simulated half; rotor loads about the axis are twice it
+        double Fp[3], Fv[3], Mp[3], Mv[3]; S.forces(Fp, Fv, Mp, Mv);
+        int d = 0; while (hm.periodic.sign[d] < 0) ++d;
+        std::printf("half domain: forces.csv holds one half. Full rotor along the %c axis: force %.8g N, moment %.8g N m\n",
+                    "xyz"[d], 2 * (Fp[d] + Fv[d]), 2 * (Mp[d] + Mv[d]));
+    }
     if (timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
     if (!writeDir.empty()) { S.write(writeDir); std::printf("fields written to %s\n", writeDir.c_str()); }
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }

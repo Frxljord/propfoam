@@ -6,7 +6,7 @@ CXX ?= g++
 CXXFLAGS := -O3 -std=c++20 -fopenmp -march=native -ffp-contract=off -Wall -Wno-unused-result
 NVFLAGS := -O3 -std=c++20 -arch=native -Xcompiler "-fopenmp -march=native" -I$(CUDA)/include --expt-relaxed-constexpr --extended-lambda --fmad=false -Xcompiler -ffp-contract=off --default-stream per-thread
 LDCUDA := -L$(CUDA)/lib -Xlinker -rpath=$(CUDA)/lib -lgomp
-HOST_SRC := src/foam_io.cpp src/mesh.cpp src/ncc.cpp src/mover.cpp
+HOST_SRC := src/foam_io.cpp src/mesh.cpp src/periodic.cpp src/ncc.cpp src/mover.cpp
 HOST_OBJ := $(HOST_SRC:src/%.cpp=build/%.o)
 
 all: build/test_mesh build/libgf.a build/gfrun

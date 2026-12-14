@@ -105,6 +105,31 @@ The fields are those of the RAS model (`k`, `omega`, `nut`, `gammaInt`), so a RA
 
 **Before using it for LES.** `div(phi,U)` supports only `linearUpwind`, which is dissipative for resolved turbulence. The model has been checked against OpenFOAM, not validated against experiment or DNS.
 
+## Half-domain periodicity
+
+A rotor with 180-degree symmetry can be run on half its domain. Name the two patches on the cutting plane in
+`system/createNonConformalCouplesDict`, as for OpenFOAM's `createNonConformalCouples`:
+
+```
+nonConformalCouples
+{
+    periodic180
+    {
+        patches         (periodicA periodicB);
+        transform       rotational;
+        rotationAxis    (0 1 0);
+        rotationCentre  (0 0 0);
+        rotationAngle   180;
+    }
+}
+```
+
+- The patches are of type `patch`, lie in one plane through the axis, and need not match face for face. Their entries in the field files are `zeroGradient`; `gfrun` takes no values from them.
+- The axis must be a coordinate axis and equal to the MRF axis. Steady and transient MRF work; moving meshes do not.
+- `forces.csv` holds the simulated half. Axial force and moment of the rotor are twice it, and `gfrun` prints them at the end.
+- Acoustics includes the rotated half of the surface.
+- A mesh already processed by `createNonConformalCouples` is accepted; its empty `nonConformal*` patches are ignored.
+
 ## Acoustics (Farassat 1A)
 
 `gfrun` can predict observer noise while it runs. It uses impermeable F1A on a wall patch, including the surface-normal-rate term `p dn/dt` of "Modified Formulation 1A" ([arXiv:2606.07081](https://arxiv.org/abs/2606.07081), Eq. 11): the whole vector `p n` is differentiated in time.

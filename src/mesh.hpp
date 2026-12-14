@@ -21,6 +21,21 @@ struct Patch {
     int bstart = 0;  // offset into boundary-face arrays (start - nInternalFaces)
 };
 
+// Half-domain 180-degree rotational periodicity (periodic.cpp). The two patches are removed from the boundary
+// and their overlaps become internal faces. A coupled face is stored in the frame of its owner cell: the
+// neighbour's position is R(x) = offset + sign*x and its vector components are multiplied by sign.
+struct Periodic {
+    bool on = false;
+    V3 sign{1, 1, 1}, offset{0, 0, 0};
+    std::vector<int8_t> face;                    // per face: 1 = coupled periodic face
+    struct Side { std::string name; int size = 0; std::vector<double> area; };
+    Side a, b;                                   // the original patches
+    struct Piece { int face, ia, ib; bool aOwner; double area; };
+    std::vector<Piece> pieces;                   // coupled faces and the patch faces they came from
+    double uncovered = 0;                        // unmatched fraction of the patch area
+    V3 rotate(const V3& x) const { return {offset[0] + sign[0] * x[0], offset[1] + sign[1] * x[1], offset[2] + sign[2] * x[2]}; }
+};
+
 struct Mesh {
     int nCells = 0, nInternalFaces = 0, nFaces = 0, nPoints = 0;
     int nBFaces() const { return nFaces - nInternalFaces; }
@@ -54,7 +69,11 @@ struct Mesh {
     std::vector<double> hFace;                   // max |n_f & (Cf - C)| (maxDeltaxyz without deltaCoeff)
     std::vector<double> wallSpan;                // max - min of n_wall & Cf over the cell's faces (IDDESDelta)
 
+    Periodic periodic;
+
     void read(const std::string& caseDir, const std::string& zoneName);
+    // couple the patches named by a rotational entry of system/createNonConformalCouplesDict, if there is one
+    void couplePeriodic(const std::string& caseDir);
     void computeGeometry();
     void buildAddressing();
     void computeWallDistance();

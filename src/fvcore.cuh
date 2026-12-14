@@ -30,11 +30,18 @@ struct DM {
     __device__ double cfc(int d, int f) const { return Cf[d * nF + f]; }
     __device__ double cc(int d, int c) const { return C[d * nC + c]; }
     __device__ double nf(int d, int f) const { return Sf[d * nF + f] / magSf[f]; }
+    // half-domain periodicity (Periodic in mesh.hpp). Without it all of these are the plain neighbour values.
+    const int8_t* cyc = nullptr;       // nF
+    double rs[3] = {1, 1, 1}, rx[3] = {0, 0, 0};
+    __device__ bool per(int f) const { return cyc && cyc[f]; }
+    __device__ double sg(int d, int f) const { return per(f) ? rs[d] : 1.0; }                      // vector component d
+    __device__ double cfN(int d, int f) const { return per(f) ? rx[d] + rs[d] * cfc(d, f) : cfc(d, f); }   // face centre, neighbour frame
+    __device__ double ccN(int d, int f) const { return per(f) ? rx[d] + rs[d] * cc(d, nei[f]) : cc(d, nei[f]); }  // neighbour centre, owner frame
 };
 
 struct DeviceMesh {
     DArray<int> own, nei, cfs, cf, rowStart, colIdx, nzFace, bPatch;
-    DArray<int8_t> nzUp, zone, mrfFace;
+    DArray<int8_t> nzUp, zone, mrfFace, cyc;
     DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, cornerW;
     std::vector<int> wallFacesB;  // boundary indices of wall faces (host)
     DM view{};
@@ -53,6 +60,10 @@ struct DeviceMesh {
         cornerW.upload(cw);
         view = DM{m.nCells, m.nInternalFaces, m.nFaces, m.nBFaces(), own, nei, cfs, cf, rowStart, colIdx, nzFace, nzUp,
                   Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, cornerW};
+        if (m.periodic.on) {
+            cyc.upload(m.periodic.face); view.cyc = cyc;
+            for (int d = 0; d < 3; ++d) { view.rs[d] = m.periodic.sign[d]; view.rx[d] = m.periodic.offset[d]; }
+        }
     }
 };
 

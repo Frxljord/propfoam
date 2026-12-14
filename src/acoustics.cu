@@ -64,7 +64,13 @@ Acoustics::Acoustics(Simple& s, const AcousticOptions& o, long totalSteps, const
     }
     faces = int(ids.size());
     if (!faces) throw std::runtime_error("acoustics: the selected patches have no faces");
-    if (rotating && rotating != faces)
+    const bool mixed = rotating && rotating != faces;
+    if (S.hm.periodic.on) {   // the other half of the surface: the same faces, turned by 180 degrees
+        imageFrom = faces;
+        ids.insert(ids.end(), ids.begin(), ids.begin() + imageFrom);
+        faces *= 2;
+    }
+    if (mixed)
         throw std::runtime_error("acoustics: the selected patches mix rotating and stationary faces");
     if (rotating) mode = cfg.moving ? Mode::MovingMesh : cfg.transient ? Mode::TransientMRF : Mode::SteadyMRF;
     else if (cfg.transient) mode = Mode::Static;
@@ -108,10 +114,15 @@ void Acoustics::captureStart()
     DM m = S.m;
     const int *id = bface, *perm = swapped ? bperm.p : nullptr;
     double *c = center0, *n = normal0, *a = area0;
+    const long image = imageFrom ? imageFrom : faces;
     forEach(faces, [=] __device__(long i) {
         const int j = perm ? perm[id[i]] : id[i], f = m.nI + j;
         a[i] = m.magSf[f];
-        for (int d = 0; d < 3; ++d) { c[3 * i + d] = m.cfc(d, f); n[3 * i + d] = -m.sf(d, f) / m.magSf[f]; }
+        for (int d = 0; d < 3; ++d) {
+            const bool turned = i >= image;
+            c[3 * i + d] = turned ? m.rx[d] + m.rs[d] * m.cfc(d, f) : m.cfc(d, f);
+            n[3 * i + d] = -(turned ? m.rs[d] : 1.0) * m.sf(d, f) / m.magSf[f];
+        }
     });
     CK(cudaStreamSynchronize(curStream()));
 }

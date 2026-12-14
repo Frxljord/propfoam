@@ -211,7 +211,7 @@ void Simple::moveMesh()
             for (int d = 0; d < 3; ++d) {
                 double v;
                 if (src >= 0) v = o[size_t(d) * oldF + src];
-                else if (f < mm.nI) { const double P = uc[size_t(d) * nC + mm.own[f]], N = uc[size_t(d) * nC + mm.nei[f]]; v = mm.w[f] * (P - N) + N; }
+                else if (f < mm.nI) { const double P = uc[size_t(d) * nC + mm.own[f]], N = mm.sg(d, f) * uc[size_t(d) * nC + mm.nei[f]]; v = mm.w[f] * (P - N) + N; }
                 else v = ub[size_t(d) * nB + f - mm.nI];
                 h[size_t(d) * nF + f] = v;
             }
@@ -248,8 +248,9 @@ void Simple::computeDdtFlux()
             double a, b = 0;
             if (f < mm.nI) {
                 const int P = mm.own[f], N = mm.nei[f];
-                a = mm.w[f] * (u0[d * nC + P] - u0[d * nC + N]) + u0[d * nC + N];
-                if (bdf2) b = mm.w[f] * (u00[d * nC + P] - u00[d * nC + N]) + u00[d * nC + N];
+                const double s = mm.sg(d, f);
+                a = mm.w[f] * (u0[d * nC + P] - s * u0[d * nC + N]) + s * u0[d * nC + N];
+                if (bdf2) b = mm.w[f] * (u00[d * nC + P] - s * u00[d * nC + N]) + s * u00[d * nC + N];
             } else { a = b0[d * nB + f - mm.nI]; if (bdf2) b = b00[d * nB + f - mm.nI]; }
             flux0 += mm.sf(d, f) * a; flux00 += mm.sf(d, f) * b;
             if (moving) { old0 += mm.sf(d, f) * f0[d * nF + f]; if (bdf2) old00 += mm.sf(d, f) * f00[d * nF + f]; }

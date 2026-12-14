@@ -58,7 +58,7 @@ private:
     long steps = 0, planned = 0;
     int flushed = 0, firstRow = 0, interval = 1, window = 0;
     std::ofstream csv;
-    int faces = 0;
+    int faces = 0, imageFrom = 0;                      // half domain: acoustic faces from here on are rotated copies
     double omegaMag = 0;
     std::vector<double> times;
     DArray<int> bface, bperm;                          // boundary-face index per acoustic face; relabelling

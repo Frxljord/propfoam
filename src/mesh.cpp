@@ -45,7 +45,8 @@ void Mesh::read(const std::string& caseDir, const std::string& zoneName)
         Patch p; p.name = b.name; p.start = b.startFace; p.size = b.nFaces; p.bstart = b.startFace - nInternalFaces;
         if (b.type == "wall") p.kind = PatchKind::Wall;
         else if (b.type == "patch") p.kind = PatchKind::Patch;
-        else throw std::runtime_error("unsupported patch type " + b.type + " (" + b.name + ")");
+        else if (p.size != 0) throw std::runtime_error("unsupported patch type " + b.type + " (" + b.name + ")");
+        else if (b.type.rfind("nonConformal", 0) != 0) throw std::runtime_error("unsupported patch type " + b.type + " (" + b.name + ")");
         if (p.size == 0) continue;
         for (int i = 0; i < p.size; ++i) bfacePatch[p.bstart + i] = int(patches.size());
         patches.push_back(p);
@@ -53,6 +54,7 @@ void Mesh::read(const std::string& caseDir, const std::string& zoneName)
     for (int b = 0; b < nBFaces(); ++b) if (bfacePatch[b] < 0) throw std::runtime_error("boundary face without patch");
 
     computeGeometry();
+    couplePeriodic(caseDir);
     buildAddressing();
     auto zones = readCellZones(pm + "cellZones");
     setMRF(zoneName, zones);
@@ -280,6 +282,7 @@ void Mesh::computeWallDistance()
             for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) if (std::find(out.begin(), out.end(), ptFaces[k]) == out.end()) out.push_back(ptFaces[k]); }
     };
     std::vector<int> nearFace;
+    std::vector<char> nearFlip;
     // 1) meshWave (FaceCellWave<wallPoint>, serial, propagationTol 0.01): exact replica of the propagation order,
     //    including wallPoint::update's absolute "diff < SMALL" rejection on squared distances.
     {
@@ -296,6 +299,8 @@ void Mesh::computeWallDistance()
         std::vector<double> fD2(nFaces, -1.0), cD2(nC, -1.0);
         std::vector<char> fChanged(nFaces, 0), cChanged(nC, 0);
         std::vector<int> fWall(nFaces, -1), cWall(nC, -1);   // nearest wall face (wallDistAddressing)
+        std::vector<char> fFlip(nFaces, 0), cFlip(nC, 0);    // that wall is seen through the periodic boundary
+        auto per = [&](int f) { return periodic.on && periodic.face[f]; };
         std::vector<int> changedFaces, changedCells;
         auto update = [&](double& d2, V3& orig, const V3& pt, const V3& o2) {
             V3 dv = sub(pt, o2); const double dist2 = dot(dv, dv);
@@ -312,8 +317,10 @@ void Mesh::computeWallDistance()
                 int cells2[2] = {owner[f], f < nInternalFaces ? neighbour[f] : -1};
                 for (int c : cells2) {
                     if (c < 0) continue;
-                    if (cOrig[c] == o) continue;
-                    if (update(cD2[c], cOrig[c], CC(c), o)) { cWall[c] = fWall[f]; if (!cChanged[c]) { cChanged[c] = 1; changedCells.push_back(c); } }
+                    const bool across = per(f) && c != owner[f];   // a periodic face is stored in its owner's frame
+                    const V3 oc = across ? periodic.rotate(o) : o;
+                    if (cOrig[c] == oc) continue;
+                    if (update(cD2[c], cOrig[c], CC(c), oc)) { cWall[c] = fWall[f]; cFlip[c] = fFlip[f] ^ char(across); if (!cChanged[c]) { cChanged[c] = 1; changedCells.push_back(c); } }
                 }
                 fChanged[f] = 0;
             }
@@ -323,8 +330,10 @@ void Mesh::computeWallDistance()
                 const V3 o = cOrig[c];
                 for (int k = cs[c]; k < cs[c + 1]; ++k) {
                     int f = cf[k];
-                    if (fOrig[f] == o) continue;
-                    if (update(fD2[f], fOrig[f], FC(f), o)) { fWall[f] = cWall[c]; if (!fChanged[f]) { fChanged[f] = 1; changedFaces.push_back(f); } }
+                    const bool across = per(f) && c != owner[f];
+                    const V3 of = across ? periodic.rotate(o) : o;
+                    if (fOrig[f] == of) continue;
+                    if (update(fD2[f], fOrig[f], FC(f), of)) { fWall[f] = cWall[c]; fFlip[f] = cFlip[c] ^ char(across); if (!fChanged[f]) { fChanged[f] = 1; changedFaces.push_back(f); } }
                 }
                 cChanged[c] = 0;
             }
@@ -333,6 +342,7 @@ void Mesh::computeWallDistance()
         }
         for (int c = 0; c < nC; ++c) y[c] = cD2[c] > -SMALLV ? std::sqrt(cD2[c]) : cD2[c];
         nearFace = cWall;
+        nearFlip = cFlip;
         // wall patches: fixedValue (wave patch distance sqrt(d2) + SMALL); other patches: zeroGradient
         for (int b = 0; b < nB; ++b) { int f = nInternalFaces + b;
             yB[b] = patches[bfacePatch[b]].kind == PatchKind::Wall ? (fD2[f] > -SMALLV ? std::sqrt(fD2[f]) + 1e-15 : fD2[f]) : -1.0; }
@@ -347,7 +357,7 @@ void Mesh::computeWallDistance()
             double d = 1e300; int best = f; for (int g : nb) { const double dg = faceDist(g, cc); if (dg < d) { d = dg; best = g; } }
             dist[w] = d; distFace[w] = best;
         }
-        for (int w = 0; w < nW; ++w) { int c = owner[wallFaces[w]]; y[c] = dist[w]; nearFace[c] = distFace[w]; found[c] = 1; }
+        for (int w = 0; w < nW; ++w) { int c = owner[wallFaces[w]]; y[c] = dist[w]; nearFace[c] = distFace[w]; nearFlip[c] = 0; found[c] = 1; }
         // nearWallDist: same smallestDist for the face's own cell
         for (int w = 0; w < nW; ++w) nearWallY[wallFaces[w] - nInternalFaces] = dist[w];
     }
@@ -369,7 +379,7 @@ void Mesh::computeWallDistance()
         for (auto& v : pc) std::sort(v.begin(), v.end());
         for (int pt : meshPoints) for (int c : pc[pt]) if (!found[c]) {
             double d = 1e300; V3 cc = CC(c);
-            for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) { const double dk = faceDist(ptFaces[k], cc); if (dk < d) { d = dk; nearFace[c] = ptFaces[k]; } }
+            for (int k = ptStart[pt]; k < ptStart[pt + 1]; ++k) { const double dk = faceDist(ptFaces[k], cc); if (dk < d) { d = dk; nearFace[c] = ptFaces[k]; nearFlip[c] = 0; } }
             y[c] = d; found[c] = 1;
         }
     }
@@ -381,13 +391,15 @@ void Mesh::computeWallDistance()
     hFace.assign(nC, 0.0); wallSpan.assign(nC, 0.0);
     for (int c = 0; c < nC; ++c) {
         V3 n{0, 0, 0};
-        if (nearFace[c] >= 0) { const int w = nearFace[c]; for (int d = 0; d < 3; ++d) n[d] = Sf[size_t(d) * nFaces + w] / magSf[w]; }
+        if (nearFace[c] >= 0) { const int w = nearFace[c]; for (int d = 0; d < 3; ++d) n[d] = Sf[size_t(d) * nFaces + w] / magSf[w] * (nearFlip[c] ? periodic.sign[d] : 1.0); }
         double lo = 1e300, hi = -1e300, h = 0.0;
         const V3 cc = CC(c);
         for (int q = cellFaceStart[c]; q < cellFaceStart[c + 1]; ++q) {
-            const int g = cellFaces[q]; const V3 fc = FC(g);
+            const int g = cellFaces[q];
+            const bool across = periodic.on && periodic.face[g] && owner[g] != c;
+            const V3 fc = across ? periodic.rotate(FC(g)) : FC(g);
             double dist = 0.0, s = 0.0;
-            for (int d = 0; d < 3; ++d) { dist += Sf[size_t(d) * nFaces + g] / magSf[g] * (fc[d] - cc[d]); s += n[d] * fc[d]; }
+            for (int d = 0; d < 3; ++d) { dist += Sf[size_t(d) * nFaces + g] / magSf[g] * (across ? periodic.sign[d] : 1.0) * (fc[d] - cc[d]); s += n[d] * fc[d]; }
             h = std::max(h, std::fabs(dist)); lo = std::min(lo, s); hi = std::max(hi, s);
         }
         hFace[c] = h; wallSpan[c] = hi - lo;

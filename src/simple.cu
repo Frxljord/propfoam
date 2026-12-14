@@ -297,7 +297,7 @@ void Simple::surfaceIntegrate(const double* ssf, double* out)
 __device__ inline void lsDelta(const DM& mm, long f, double* d)
 {
     const int P = mm.own[f];
-    if (f < mm.nI) { for (int k = 0; k < 3; ++k) d[k] = mm.cc(k, mm.nei[f]) - mm.cc(k, P); }
+    if (f < mm.nI) { for (int k = 0; k < 3; ++k) d[k] = mm.ccN(k, f) - mm.cc(k, P); }
     else {
         const double n0 = mm.nf(0, f), n1 = mm.nf(1, f), n2 = mm.nf(2, f);
         const double dn = n0 * (mm.cfc(0, f) - mm.cc(0, P)) + n1 * (mm.cfc(1, f) - mm.cc(1, P)) + n2 * (mm.cfc(2, f) - mm.cc(2, P));
@@ -313,6 +313,7 @@ void Simple::buildLeastSquares()
         double xx = 0, xy = 0, xz = 0, yy = 0, yz = 0, zz = 0;
         for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) {
             const int f = mm.cf[k]; double d[3]; lsDelta(mm, f, d);
+            if (f < mm.nI && mm.own[f] != c) for (int q = 0; q < 3; ++q) d[q] *= mm.sg(q, f);
             const double mag2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2], fb = mm.magSf[f] / mag2;
             const double wx = f < mm.nI ? (mm.own[f] == c ? (1 - mm.w[f]) : mm.w[f]) : 1.0;
             xx += wx * (fb * (d[0] * d[0])); xy += wx * (fb * (d[0] * d[1])); xz += wx * (fb * (d[0] * d[2]));
@@ -333,6 +334,7 @@ void Simple::buildLeastSquares()
         };
         double a[3]; dot(mm.own[f], a);
         if (f < mm.nI) {
+            for (int k = 0; k < 3; ++k) d[k] *= mm.sg(k, f);
             double b[3]; dot(mm.nei[f], b);
             for (int k = 0; k < 3; ++k) { pv[size_t(k) * mm.nF + f] = (1 - mm.w[f]) * fb * a[k]; nv[size_t(k) * mm.nF + f] = -mm.w[f] * fb * b[k]; }
         } else for (int k = 0; k < 3; ++k) pv[size_t(k) * mm.nF + f] = fb * a[k];
@@ -346,6 +348,7 @@ void Simple::gradScalar(const FV& F, int c, GradSpec gs, double* gi, double* gb,
     DM mm = m;
     const int nC = m.nC, nB = m.nB;
     const bool limited = gs.limited, lsq = gs.base == 1; const double *lP = lsP, *lN = lsN;
+    const bool vec = F.nComp == 3;   // a vector component changes sign across the periodic boundary
     forEach(nC, [=] __device__(long cell) {
         double g[3] = {0, 0, 0};
         const double* vin = F.in + size_t(c) * nC; const double* vb = F.b + size_t(c) * nB;
@@ -354,7 +357,8 @@ void Simple::gradScalar(const FV& F, int c, GradSpec gs, double* gi, double* gb,
             for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) {
                 const int f = mm.cf[k];
                 if (f < mm.nI) {
-                    const double dv = vin[mm.nei[f]] - vin[mm.own[f]];
+                    const double s = vec ? mm.sg(c, f) : 1.0;
+                    const double dv = mm.own[f] == cell ? s * vin[mm.nei[f]] - vin[mm.own[f]] : vin[mm.nei[f]] - s * vin[mm.own[f]];
                     if (mm.own[f] == cell) for (int d = 0; d < 3; ++d) g[d] += lP[size_t(d) * mm.nF + f] * dv;
                     else for (int d = 0; d < 3; ++d) g[d] -= lN[size_t(d) * mm.nF + f] * dv;
                 } else { const double dv = vb[f - mm.nI] - vc; for (int d = 0; d < 3; ++d) g[d] += lP[size_t(d) * mm.nF + f] * dv; }
@@ -364,11 +368,14 @@ void Simple::gradScalar(const FV& F, int c, GradSpec gs, double* gi, double* gb,
         // value is loaded anyway. The accumulation order per component is unchanged.
         for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) {
             const int f = mm.cf[k];
-            double ssf;
-            if (f < mm.nI) { const double P = vin[mm.own[f]], N = vin[mm.nei[f]]; ssf = mm.w[f] * (P - N) + N; }
-            else ssf = vb[f - mm.nI];
             const bool plus = f >= mm.nI || mm.own[f] == cell;
-            for (int d = 0; d < 3; ++d) { const double t = mm.sf(d, f) * ssf; if (plus) g[d] += t; else g[d] -= t; }
+            double ssf;
+            if (f < mm.nI) {
+                const double s = vec ? mm.sg(c, f) : 1.0;
+                const double P = vin[mm.own[f]], N = s * vin[mm.nei[f]]; ssf = mm.w[f] * (P - N) + N;
+                if (!plus) ssf *= s;
+            } else ssf = vb[f - mm.nI];
+            for (int d = 0; d < 3; ++d) { if (plus) g[d] += mm.sf(d, f) * ssf; else g[d] -= mm.sg(d, f) * mm.sf(d, f) * ssf; }
         }
         for (int d = 0; d < 3; ++d) g[d] /= mm.V[cell];
         }
@@ -377,14 +384,16 @@ void Simple::gradScalar(const FV& F, int c, GradSpec gs, double* gi, double* gb,
             double mx = vc, mn = vc;
             for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) {
                 const int f = mm.cf[k];
-                const double o = f < mm.nI ? (mm.own[f] == cell ? vin[mm.nei[f]] : vin[mm.own[f]]) : vb[f - mm.nI];
+                const double o = f < mm.nI ? (vec ? mm.sg(c, f) : 1.0) * (mm.own[f] == cell ? vin[mm.nei[f]] : vin[mm.own[f]]) : vb[f - mm.nI];
                 mx = fmax(mx, o); mn = fmin(mn, o);
             }
             mx -= vc; mn -= vc;
             double lim = 1.0;
             for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) {
                 const int f = mm.cf[k];
-                const double ex = (mm.cfc(0, f) - mm.cc(0, cell)) * g[0] + (mm.cfc(1, f) - mm.cc(1, cell)) * g[1] + (mm.cfc(2, f) - mm.cc(2, cell)) * g[2];
+                const bool nb = f < mm.nI && mm.own[f] != cell;
+                double ex = 0.0;
+                for (int d = 0; d < 3; ++d) ex += ((nb ? mm.cfN(d, f) : mm.cfc(d, f)) - mm.cc(d, cell)) * g[d];
                 double r;
                 if (ex > SMALL) r = mx / ex; else if (ex < -SMALL) r = mn / ex; else continue;
                 lim = fmin(lim, fmin(r, 1.0));
@@ -490,11 +499,12 @@ void Simple::laplacian(Matrix& M, int comp0, Field& F, const double* gMSf, doubl
         for (int c = 0; c < nc; ++c) {
             double s = 0.0;
             for (int d = 0; d < 3; ++d) {
-                const double gP = gradIn[size_t(d * nc + c) * nC + P], gN = gradIn[size_t(d * nc + c) * nC + N];
+                const double sc = nc == 3 ? mm.sg(c, f) : 1.0;
+                const double gP = gradIn[size_t(d * nc + c) * nC + P], gN = mm.sg(d, f) * sc * gradIn[size_t(d * nc + c) * nC + N];
                 s += mm.cv[d * mm.nF + f] * (mm.w[f] * (gP - gN) + gN);
             }
             corr[c] = s; cm2 += s * s;
-            const double sg = mm.ndc[f] * (v.I(c, N) - v.I(c, P)); un2 += sg * sg;
+            const double sg = mm.ndc[f] * ((nc == 3 ? mm.sg(c, f) : 1.0) * v.I(c, N) - v.I(c, P)); un2 += sg * sg;
         }
         const double lim = lc < 0 ? 1.0 : fmin(lc * sqrt(un2) / ((1 - lc) * sqrt(cm2) + SMALL), 1.0);   // lc < 0: plain 'corrected'
         for (int c = 0; c < nc; ++c) ffc[size_t(c) * mm.nF + f] = gMSf[f] * (lim * corr[c]);
@@ -505,7 +515,7 @@ void Simple::laplacian(Matrix& M, int comp0, Field& F, const double* gMSf, doubl
         const double* fc = ffc + size_t(c) * m.nF;
         forEach(nC, [=] __device__(long cell) {
             double s = 0.0;
-            for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) { const int f = mm.cf[k]; if (f >= mm.nI || mm.own[f] == cell) s += fc[f]; else s -= fc[f]; }
+            for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) { const int f = mm.cf[k]; if (f >= mm.nI || mm.own[f] == cell) s += fc[f]; else s -= (nc == 3 ? mm.sg(c, f) : 1.0) * fc[f]; }
             src[(comp0 + c) * nC + cell] -= sign * (mm.V[cell] * (s / mm.V[cell]));
         });
     }
@@ -542,7 +552,8 @@ void Simple::linearUpwindCorrection(Matrix& M, const double* g)
     forEach(m.nF, [=] __device__(long f) {
         if (f >= mm.nI) { fc[f] = 0.0; return; }
         const int cu = ph[f] > 0 ? mm.own[f] : mm.nei[f];
-        const double d0 = mm.cfc(0, f) - mm.cc(0, cu), d1 = mm.cfc(1, f) - mm.cc(1, cu), d2 = mm.cfc(2, f) - mm.cc(2, cu);
+        const bool nb = cu != mm.own[f];
+        const double d0 = (nb ? mm.cfN(0, f) : mm.cfc(0, f)) - mm.cc(0, cu), d1 = (nb ? mm.cfN(1, f) : mm.cfc(1, f)) - mm.cc(1, cu), d2 = (nb ? mm.cfN(2, f) : mm.cfc(2, f)) - mm.cc(2, cu);
         fc[f] = ph[f] * (d0 * g[cu] + d1 * g[nC + cu] + d2 * g[2 * nC + cu]);
     });
     forEach(nC, [=] __device__(long cell) {
@@ -608,6 +619,15 @@ void Simple::solveMatrix(Matrix& M, Field& F, int c, const SolverCtl& ctl, bool 
         d[cell] = dd; b[cell] = bb;
     });
     double* x = F.in.p + size_t(c) * nC;
+    // vector components that change sign across the periodic boundary couple with negated coefficients
+    const double *upC = M.upper, *loC = M.asym ? M.lower.p : nullptr;
+    if (F.nComp == 3 && m.cyc && m.rs[c] < 0) {
+        const size_t nI = m.nI;
+        if (perUp.n != nI) { perUp.alloc(nI); perLo.alloc(nI); }
+        double *u = perUp, *l = perLo; const double *u0 = M.upper, *l0 = M.L(); const double sc = m.rs[c];
+        forEach(m.nI, [=] __device__(long f) { const double s = mm.cyc[f] ? sc : 1.0; u[f] = s * u0[f]; l[f] = s * l0[f]; });
+        upC = u; if (loC) loC = l;
+    }
     if (pressureSolve && (&F == &p || &F == &pcorr)) {
         if (!symmetric) throw std::runtime_error("external pressure backend requires symmetric matrix");
         const Perf P = pressureSolve(d, M.upper, b, x, ctl, reuseMatrix);
@@ -615,10 +635,10 @@ void Simple::solveMatrix(Matrix& M, Field& F, int c, const SolverCtl& ctl, bool 
         CK(cudaMemcpy(st, &h, sizeof h, cudaMemcpyHostToDevice));
         return;
     }
-    if (ctl.name != "PBiCGStab") { ofs.solveAsync(d, M.upper, symmetric ? nullptr : M.lower.p, b, x, ctl, st, reuseMatrix); return; }
+    if (ctl.name != "PBiCGStab") { ofs.solveAsync(d, upC, symmetric ? nullptr : loC, b, x, ctl, st, reuseMatrix); return; }
     // PBiCGStab: Jacobi-preconditioned BiCGStab (used only by the tight-tolerance twin tests, where the
     // solution is converged to round-off and the iterate path is irrelevant)
-    const double *up = M.upper, *lo = M.L(); double* val = csrVal;
+    const double *up = upC, *lo = loC ? loC : upC; double* val = csrVal;
     forEach(nC, [=] __device__(long cell) {
         for (int k = mm.rowStart[cell]; k < mm.rowStart[cell + 1]; ++k) val[k] = mm.nzUp[k] ? up[mm.nzFace[k]] : lo[mm.nzFace[k]];
     });
@@ -673,6 +693,11 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
 {
     m = dmesh.view;
     const int nC = m.nC, nB = m.nB, nF = m.nF;
+    if (hm.periodic.on) {
+        if (cfg.moving) throw std::runtime_error("periodic half domain: moving meshes are not supported (MRF only)");
+        for (int d = 0; d < 3; ++d) if (hm.periodic.sign[d] < 0 && cfg.Omega[d] != 0)
+            throw std::runtime_error("periodic half domain: the MRF axis differs from the periodic rotationAxis");
+    }
     U.alloc(3, nC, nB); p.alloc(1, nC, nB); k.alloc(1, nC, nB); omega.alloc(1, nC, nB); nut.alloc(1, nC, nB); gam.alloc(1, nC, nB); yF.alloc(1, nC, nB);
     U.gs = cfg.gradU; p.gs = cfg.gradP; k.gs = cfg.gradK; omega.gs = cfg.gradOmega; gam.gs = cfg.gradGamma; nut.gs = yF.gs = cfg.gradDefault;
     Pklim.alloc(nC); Pklim.zero(); pPrevIn.alloc(nC); pPrevB.alloc(nB);
@@ -726,6 +751,7 @@ void Simple::readFields(const std::string& dir)
     const int nC = m.nC, nB = m.nB;
     std::vector<PatchInfo> pinfo;
     for (auto& pp : hm.patches) if (!isNccPatch(pp.name)) pinfo.push_back(PatchInfo{pp.name, pp.kind == PatchKind::Wall ? "wall" : "patch", pp.size, pp.start});
+    if (hm.periodic.on) for (const auto* side : {&hm.periodic.a, &hm.periodic.b}) pinfo.push_back(PatchInfo{side->name, "patch", side->size, 0});
     auto load = [&](Field& F, const std::string& name) {
         VolFieldData d = readVolField(dir + "/" + name, nC, pinfo, F.nComp);
         bcDicts[name] = d.patches;
@@ -776,11 +802,17 @@ void Simple::readFields(const std::string& dir)
     // phi: read if present, else fvc::flux(U)
     if (!cfg.moving && std::filesystem::exists(dir + "/phi")) {
         Dict d = parseDictFile(dir + "/phi");
-        std::vector<double> ph(m.nF);
-        auto in = fieldEntry(d.at("internalField"), m.nI, 1);
-        std::copy(in.begin(), in.end(), ph.begin());
+        std::vector<double> ph(m.nF, 0.0);
+        const Periodic& per = hm.periodic;
+        auto in = fieldEntry(d.at("internalField"), m.nI - long(per.pieces.size()), 1);
+        for (long f = 0, k2 = 0; f < m.nI; ++f) if (!per.on || !per.face[f]) ph[f] = in[k2++];
         const Dict& bf = d.sub("boundaryField");
+        if (per.on) {   // flux out of the first patch, shared by area among its coupled faces
+            const auto va = fieldEntry(bf.sub(per.a.name).at("value"), per.a.size, 1);
+            for (const auto& q : per.pieces) ph[q.face] = (q.aOwner ? 1.0 : -1.0) * va[q.ia] * (q.area / per.a.area[q.ia]);
+        }
         for (auto& pp : hm.patches) {
+            if (isNccPatch(pp.name)) continue;
             auto v = fieldEntry(bf.sub(pp.name).at("value"), pp.size, 1);
             std::copy(v.begin(), v.end(), ph.begin() + pp.start);
         }
@@ -790,7 +822,7 @@ void Simple::readFields(const std::string& dir)
         forEach(m.nF, [=] __device__(long f) {
             if (f < mm.nI) {
                 double s = 0.0; const int P = mm.own[f], N = mm.nei[f];
-                for (int d = 0; d < 3; ++d) { const double a = ui[d * nCc + P], b = ui[d * nCc + N]; s += mm.sf(d, f) * (mm.w[f] * (a - b) + b); }
+                for (int d = 0; d < 3; ++d) { const double a = ui[d * nCc + P], b = mm.sg(d, f) * ui[d * nCc + N]; s += mm.sf(d, f) * (mm.w[f] * (a - b) + b); }
                 ph[f] = s;
             } else { const long j = f - mm.nI; ph[f] = mm.sf(0, f) * ub[j] + mm.sf(1, f) * ub[nBb + j] + mm.sf(2, f) * ub[2 * nBb + j]; }
         });
@@ -955,10 +987,11 @@ void Simple::momentumAndPressure()
         forEach(nF, [=] __device__(long f) {
             if (f >= mm.nI) { for (int c = 0; c < 3; ++c) fc[c * mm.nF + f] = 0.0; return; }
             const int cu = ph[f] > 0 ? mm.own[f] : mm.nei[f];
-            const double d0 = mm.cfc(0, f) - mm.cc(0, cu), d1 = mm.cfc(1, f) - mm.cc(1, cu), d2 = mm.cfc(2, f) - mm.cc(2, cu);
+            const bool nb = cu != mm.own[f];
+            const double d0 = (nb ? mm.cfN(0, f) : mm.cfc(0, f)) - mm.cc(0, cu), d1 = (nb ? mm.cfN(1, f) : mm.cfc(1, f)) - mm.cc(1, cu), d2 = (nb ? mm.cfN(2, f) : mm.cfc(2, f)) - mm.cc(2, cu);
             for (int c = 0; c < 3; ++c) {
                 const double corr = d0 * g[size_t(T9(0, c)) * nC + cu] + d1 * g[size_t(T9(1, c)) * nC + cu] + d2 * g[size_t(T9(2, c)) * nC + cu];
-                fc[c * mm.nF + f] = ph[f] * corr;
+                fc[c * mm.nF + f] = ph[f] * corr * (nb ? mm.sg(c, f) : 1.0);   // owner frame
             }
         });
         double* src = M.source;
@@ -966,7 +999,7 @@ void Simple::momentumAndPressure()
             double s[3] = {0, 0, 0};
             for (int k2 = mm.cfs[cell]; k2 < mm.cfs[cell + 1]; ++k2) {
                 const int f = mm.cf[k2]; const bool pl = f >= mm.nI || mm.own[f] == cell;
-                for (int c = 0; c < 3; ++c) { if (pl) s[c] += fc[c * mm.nF + f]; else s[c] -= fc[c * mm.nF + f]; }
+                for (int c = 0; c < 3; ++c) { if (pl) s[c] += fc[c * mm.nF + f]; else s[c] -= mm.sg(c, f) * fc[c * mm.nF + f]; }
             }
             for (int c = 0; c < 3; ++c) src[c * nC + cell] -= mm.V[cell] * (s[c] / mm.V[cell]);
         });
@@ -1005,6 +1038,7 @@ void Simple::momentumAndPressure()
             double tf[9];
             if (f < mm.nI) {
                 double tP[9], tN[9]; cellT(mm.own[f], tP); cellT(mm.nei[f], tN);
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) tN[3 * i + j] *= mm.sg(i, f) * mm.sg(j, f);
                 for (int q = 0; q < 9; ++q) tf[q] = mm.w[f] * (tP[q] - tN[q]) + tN[q];
             } else {
                 const long j = f - mm.nI; double a[9]; for (int q = 0; q < 9; ++q) a[q] = gb[size_t(q) * nB + j];
@@ -1018,7 +1052,7 @@ void Simple::momentumAndPressure()
             double s[3] = {0, 0, 0};
             for (int k2 = mm.cfs[cell]; k2 < mm.cfs[cell + 1]; ++k2) {
                 const int f = mm.cf[k2]; const bool pl = f >= mm.nI || mm.own[f] == cell;
-                for (int c = 0; c < 3; ++c) { if (pl) s[c] += fs[c * mm.nF + f]; else s[c] -= fs[c * mm.nF + f]; }
+                for (int c = 0; c < 3; ++c) { if (pl) s[c] += fs[c * mm.nF + f]; else s[c] -= mm.sg(c, f) * fs[c * mm.nF + f]; }
             }
             for (int c = 0; c < 3; ++c) src[c * nC + cell] += mm.V[cell] * (s[c] / mm.V[cell]);
         });
@@ -1066,7 +1100,7 @@ void Simple::momentumAndPressure()
                 double lh = 0.0;
                 for (int k2 = mm.cfs[c]; k2 < mm.cfs[c + 1]; ++k2) {
                     const int f = mm.cf[k2]; if (f >= mm.nI) continue;
-                    if (mm.own[f] == c) lh -= up[f] * ui[q * nC + mm.nei[f]]; else lh -= lo[f] * ui[q * nC + mm.own[f]];
+                    if (mm.own[f] == c) lh -= up[f] * (mm.sg(q, f) * ui[q * nC + mm.nei[f]]); else lh -= lo[f] * (mm.sg(q, f) * ui[q * nC + mm.own[f]]);
                 }
                 h += lh + src[q * nC + c];
                 for (int k2 = mm.cfs[c]; k2 < mm.cfs[c + 1]; ++k2) { const int f = mm.cf[k2]; if (f >= mm.nI) h += bc[q * nB + f - mm.nI]; }
@@ -1088,7 +1122,7 @@ void Simple::momentumAndPressure()
             double s;
             if (f < mm.nI) {
                 const int P = mm.own[f], N = mm.nei[f]; s = 0.0;
-                for (int d = 0; d < 3; ++d) { const double a = hb[d * nC + P], b = hb[d * nC + N]; s += mm.sf(d, f) * (mm.w[f] * (a - b) + b); }
+                for (int d = 0; d < 3; ++d) { const double a = hb[d * nC + P], b = mm.sg(d, f) * hb[d * nC + N]; s += mm.sf(d, f) * (mm.w[f] * (a - b) + b); }
             } else { const long j = f - mm.nI; s = mm.sf(0, f) * hbb[j] + mm.sf(1, f) * hbb[nB + j] + mm.sf(2, f) * hbb[2 * nB + j]; }
             ph2[f] = s;
         });
@@ -1139,7 +1173,7 @@ void Simple::momentumAndPressure()
                         const int P = mm.own[f], N = mm.nei[f];
                         const double un = mm.ndc[f] * (pin[N] - pin[P]);   // uncorrected snGrad (nonOrthDeltaCoeffs)
                         double corr = 0.0;
-                        for (int dd = 0; dd < 3; ++dd) corr += mm.cv[dd * mm.nF + f] * (mm.w[f] * (gp0[dd * nC + P] - gp0[dd * nC + N]) + gp0[dd * nC + N]);
+                        for (int dd = 0; dd < 3; ++dd) { const double gN = mm.sg(dd, f) * gp0[dd * nC + N]; corr += mm.cv[dd * mm.nF + f] * (mm.w[f] * (gp0[dd * nC + P] - gN) + gN); }
                         const double lim = lc < 0 ? 1.0 : fmin(lc * fabs(un) / ((1 - lc) * fabs(corr) + SMALL), 1.0);
                         sg = un + lim * corr;
                         const double dP = rt[P] - ra[P], dN = rt[N] - ra[N];
@@ -1578,9 +1612,10 @@ void Simple::gammaEquation()
         forEach(nI, [=] __device__(long f) {
             const int P = mm.own[f], N = mm.nei[f];
             const double gradf = gi[N] - gi[P];
-            const double d0 = mm.cc(0, N) - mm.cc(0, P), d1 = mm.cc(1, N) - mm.cc(1, P), d2 = mm.cc(2, N) - mm.cc(2, P);
+            const double d0 = mm.ccN(0, f) - mm.cc(0, P), d1 = mm.ccN(1, f) - mm.cc(1, P), d2 = mm.ccN(2, f) - mm.cc(2, P);
             const int cu = ph[f] > 0 ? P : N;
-            const double gradcf = d0 * gg[cu] + d1 * gg[nC + cu] + d2 * gg[2 * nC + cu];
+            const bool nb = cu == N;   // the neighbour's gradient turned into the owner frame
+            const double gradcf = d0 * (nb ? mm.sg(0, f) : 1.0) * gg[cu] + d1 * (nb ? mm.sg(1, f) : 1.0) * gg[nC + cu] + d2 * (nb ? mm.sg(2, f) : 1.0) * gg[2 * nC + cu];
             double r;
             if (fabs(gradcf) >= 1000 * fabs(gradf)) r = 2 * 1000 * (gradcf >= 0 ? 1.0 : -1.0) * (gradf >= 0 ? 1.0 : -1.0) - 1;
             else r = 2 * (gradcf / gradf) - 1;
@@ -1678,11 +1713,24 @@ void Simple::write(const std::string& dir)
     if (swap) relabel();
     std::vector<PatchInfo> pinfo;
     for (auto& pp : hm.patches) if (!isNccPatch(pp.name)) pinfo.push_back(PatchInfo{pp.name, pp.kind == PatchKind::Wall ? "wall" : "patch", pp.size, pp.start});
+    const Periodic& per = hm.periodic;
+    if (per.on) for (const auto* side : {&per.a, &per.b}) pinfo.push_back(PatchInfo{side->name, "patch", side->size, 0});
+    // values on the periodic patches: those of the cell next to each face (they are zeroGradient in the case)
+    auto periodicValues = [&](const std::vector<double>& iv, int nc, std::vector<std::vector<double>>& pv) {
+        if (!per.on) return;
+        std::vector<double> va(size_t(per.a.size) * nc), vb(size_t(per.b.size) * nc);
+        for (const auto& q : per.pieces) {
+            const int own = hm.owner[q.face], nei = hm.neighbour[q.face], ca = q.aOwner ? own : nei, cb = q.aOwner ? nei : own;
+            for (int c = 0; c < nc; ++c) { va[size_t(q.ia) * nc + c] = iv[size_t(ca) * nc + c]; vb[size_t(q.ib) * nc + c] = iv[size_t(cb) * nc + c]; }
+        }
+        pv.push_back(std::move(va)); pv.push_back(std::move(vb));
+    };
     auto out = [&](Field& F, const char* name, const char* cls, const char* dims) {
         auto in = F.in.download(), b = F.b.download(); const int nc = F.nComp, nC = m.nC, nB = m.nB;
         std::vector<double> iv(in.size()); for (int i = 0; i < nC; ++i) for (int c = 0; c < nc; ++c) iv[size_t(i) * nc + c] = in[size_t(c) * nC + i];
         std::vector<std::vector<double>> pv;
         for (auto& pp : hm.patches) { if (isNccPatch(pp.name)) continue; std::vector<double> v(size_t(pp.size) * nc); for (int i = 0; i < pp.size; ++i) for (int c = 0; c < nc; ++c) v[size_t(i) * nc + c] = b[size_t(c) * nB + pp.bstart + i]; pv.push_back(v); }
+        periodicValues(iv, nc, pv);
         writeVolField(dir + "/" + name, name, cls, dims, nc, iv, pinfo, pv, bcDicts.count(name) ? &bcDicts.at(name) : nullptr);
     };
     out(U, "U", "volVectorField", "[0 1 -1 0 0 0 0]"); out(p, "p", "volScalarField", "[0 2 -2 0 0 0 0]");
@@ -1694,6 +1742,7 @@ void Simple::write(const std::string& dir)
             const auto v = a.download();
             std::vector<std::vector<double>> pv;
             for (auto& pp : hm.patches) { if (isNccPatch(pp.name)) continue; std::vector<double> b(pp.size); for (int i = 0; i < pp.size; ++i) b[i] = v[hm.owner[hm.owner.size() - m.nB + pp.bstart + i]]; pv.push_back(b); }
+            periodicValues(v, 1, pv);
             writeVolField(dir + "/" + name, name, "volScalarField", dims, 1, v, pinfo, pv);
         };
         diag(fdTilda, "fdTilda", "[0 0 0 0 0 0 0]"); diag(delta, "IDDESDelta", "[0 1 0 0 0 0 0]");
@@ -1702,9 +1751,15 @@ void Simple::write(const std::string& dir)
     // Not written for a moving mesh (its coupled faces exist only at this instant).
     if (!cfg.moving) {
         const auto ph = phi.download();
-        std::vector<double> in(ph.begin(), ph.begin() + m.nI);
+        std::vector<double> in;
+        for (int f = 0; f < m.nI; ++f) if (!per.on || !per.face[f]) in.push_back(ph[f]);
         std::vector<std::vector<double>> pv;
-        for (auto& pp : hm.patches) pv.emplace_back(ph.begin() + pp.start, ph.begin() + pp.start + pp.size);
+        for (auto& pp : hm.patches) if (!isNccPatch(pp.name)) pv.emplace_back(ph.begin() + pp.start, ph.begin() + pp.start + pp.size);
+        if (per.on) {   // each patch's flux out of its own cells
+            std::vector<double> va(per.a.size, 0.0), vb(per.b.size, 0.0);
+            for (const auto& q : per.pieces) { const double out_a = q.aOwner ? ph[q.face] : -ph[q.face]; va[q.ia] += out_a; vb[q.ib] -= out_a; }
+            pv.push_back(std::move(va)); pv.push_back(std::move(vb));
+        }
         writeVolField(dir + "/phi", "phi", "surfaceScalarField", "[0 3 -1 0 0 0 0]", 1, in, pinfo, pv);
     }
     if (swap) relabel();
