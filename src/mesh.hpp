@@ -54,7 +54,8 @@ struct Mesh {
     std::vector<double> hFace;                   // max |n_f & (Cf - C)| (maxDeltaxyz without deltaCoeff)
     std::vector<double> wallSpan;                // max - min of n_wall & Cf over the cell's faces (IDDESDelta)
 
-    void read(const std::string& caseDir, const std::string& zoneName);
+    // zoneName empty: no rotating zone. wallDistance false: y, yB and nearWallY stay zero (potential flow).
+    void read(const std::string& caseDir, const std::string& zoneName, bool wallDistance = true);
     void computeGeometry();
     void buildAddressing();
     void computeWallDistance();

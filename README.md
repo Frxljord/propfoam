@@ -8,6 +8,7 @@
 
 - Steady and transient solvers
 - Sliding-mesh rotation and MRF
+- `potentialFoam` initialisation with MRF
 - FP64 AMGX pressure solve by default, with native alternatives
 - In-situ Farassat 1A noise prediction at any number of observers
 
@@ -15,6 +16,7 @@
 
 - [Quick start](#quick-start)
 - [Pressure backends](#pressure-backends)
+- [Potential flow initialisation](#potential-flow-initialisation)
 - [Acoustics](#acoustics-farassat-1a)
 - [Performance and accuracy](#performance-and-accuracy)
 - [Notes](#notes)
@@ -77,6 +79,59 @@ make build/gfrun_exact
 ```bash
 build/gfrun_exact CASE --iters 50 --fixed-iters
 ```
+
+## Potential flow initialisation
+
+`gfpotential` is OpenFOAM v2512 `potentialFoam` with MRF, for initialising steady cases.
+
+```bash
+make build/gfpotential
+```
+
+```bash
+build/gfpotential CASE
+```
+
+```bash
+build/gfrun CASE
+```
+
+As `potentialFoam` does, it overwrites `U` in the start time directory; keep a copy of `0/`, or use `--write DIR`.
+
+| Option | Meaning |
+| --- | --- |
+| `-initialiseUBCs` | Evaluate the `U` boundary conditions before solving. |
+| `-writep` | Also solve and write the Euler pressure. |
+| `-writephi`, `-writePhi` | Also write the flux and the velocity potential. |
+| `-pName NAME` | Name of the pressure field. |
+| `--start T`, `--write DIR` | Input time (default from `controlDict`) and output directory. |
+| `--p-backend amgx\|native` | AMGX (default), or the case's own solver as OpenFOAM runs it. |
+
+`build/gfpotential_exact` is the same tool without AMGX.
+
+### Case setup
+
+- `fvSolution`: a `solvers/Phi` entry, and optionally `potentialFlow { nNonOrthogonalCorrectors N; }`. Without a `Phi` entry, `potentialFoam` stops; `gfpotential` uses the `p` entry with `relTol 0` and says so.
+- `-writep` needs `divSchemes/div(div(phi,U)) Gauss linear;`, as in OpenFOAM.
+- MRF: any number of zones, with `nonRotatingPatches` and constant `omega`.
+- Boundary conditions for `U`: `fixedValue`, `noSlip`, `movingWallVelocity`, `zeroGradient`, `inletOutlet`, `pressureInletOutletVelocity`, `calculated`. For `p`: `fixedValue`, `zeroGradient`, `totalPressure`, `inletOutlet`, `calculated`.
+- Not supported: parallel runs, `-region`, `-withFunctionObjects`. `PhiRefPoint` / `pRefPoint` take the cell with the nearest centre.
+- Fields are written in ASCII.
+
+### Agreement with OpenFOAM
+
+On 10,368-cell MRF cases covering the boundary conditions above, `-initialiseUBCs`, `-writep`, a closed domain and least-squares gradients, `--p-backend native` matched `U`, `Phi`, `p` and `phi` of `potentialFoam` to a relative 5e-14 or better. On a 529,316-cell propeller case it matched to 1e-12 at the case's own tolerances.
+
+AMGX stops at a different iterate than GAMG. At loose tolerances (`1e-7`, `relTol 0.01`) `U` on the propeller case differed by up to 0.7% of its maximum; with both converged to `1e-10` the difference was 2e-8.
+
+### Speed
+
+Wall time, one run each. `potentialFoam` was serial.
+
+| Cells | `potentialFoam` | `gfpotential` (AMGX) | `gfpotential` (native) |
+| --- | --- | --- | --- |
+| 529,316 | 12 s | 7 s | 33 s (GPU shared with other jobs) |
+| 7,455,096 | 90 s | 17 s | not measured |
 
 ## Turbulence and transition models
 
