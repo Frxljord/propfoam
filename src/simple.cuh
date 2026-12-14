@@ -68,6 +68,7 @@ struct CaseConfig {
     std::vector<int> cellPerm, bfacePerm;    // 180-degree symmetric rotor: cell / boundary face images
     bool startRelabelled = false;            // the start position uses the renumbered rotor
     bool boundedU = true, boundedK = true, boundedOmega = true, boundedGamma = true;
+    bool lustU = false;         // div(phi,U): 'Gauss LUST grad(U)' instead of linearUpwind
 };
 CaseConfig readCaseConfig(const std::string& caseDir);
 

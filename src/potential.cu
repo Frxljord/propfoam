@@ -143,9 +143,10 @@ void PotentialFlow::readDictionaries(const std::string& caseDir)
         boundedU = s.rfind("bounded ", 0) == 0;
         if (boundedU) s = s.substr(8);
         if (s.rfind("Gauss linearUpwind ", 0) == 0) { conv = Conv::LinearUpwind; gradU = gradScheme(scheme(schemes, "gradSchemes", s.substr(19))); }
+        else if (s.rfind("Gauss LUST ", 0) == 0) { conv = Conv::LUST; gradU = gradScheme(scheme(schemes, "gradSchemes", s.substr(11))); }
         else if (s == "Gauss upwind") conv = Conv::Upwind;
         else if (s == "Gauss linear") conv = Conv::Linear;
-        else throw std::runtime_error("unsupported div(phi,U) scheme for -writep: '" + s + "' (supported: Gauss linearUpwind <grad>, upwind, linear)");
+        else throw std::runtime_error("unsupported div(phi,U) scheme for -writep: '" + s + "' (supported: Gauss linearUpwind <grad>, LUST <grad>, upwind, linear)");
         if (scheme(schemes, "divSchemes", "div(div(phi,U))") != "Gauss linear") throw std::runtime_error("div(div(phi,U)) must be Gauss linear");
     }
 
@@ -503,7 +504,7 @@ void PotentialFlow::eulerPressure()
     const double* u = U.in; const double* ub = U.b; const double* ph = phi;
 
     // fvc::div(phi,U)
-    if (conv == Conv::LinearUpwind) for (int c = 0; c < 3; ++c) gradient(U, c, gradU, grad, gradB, c, 3);
+    if (conv == Conv::LinearUpwind || conv == Conv::LUST) for (int c = 0; c < 3; ++c) gradient(U, c, gradU, grad, gradB, c, 3);
     DArray<double> face, A, S, W, Wb, divDiv;
     face.alloc(nF); A.alloc(3 * size_t(nC)); S.alloc(nC); W.alloc(3 * size_t(nC)); Wb.alloc(3 * size_t(nB)); divDiv.alloc(nC);
     const double* g = grad;
@@ -518,9 +519,11 @@ void PotentialFlow::eulerPressure()
                     const int cu = ph[f] > 0 ? P : N;   // upwind: pos0 / linearUpwind::correction: > 0
                     const int up = ph[f] >= 0 ? P : N;
                     uf = u[size_t(c) * nC + up];
-                    if (cv == Conv::LinearUpwind)
+                    if (cv == Conv::LinearUpwind || cv == Conv::LUST)
                         uf += (mm.cfc(0, f) - mm.cc(0, cu)) * g[size_t(c) * nC + cu] + (mm.cfc(1, f) - mm.cc(1, cu)) * g[size_t(3 + c) * nC + cu]
                             + (mm.cfc(2, f) - mm.cc(2, cu)) * g[size_t(6 + c) * nC + cu];
+                    if (cv == Conv::LUST)   // 0.75 linear + 0.25 linearUpwind
+                        uf = 0.75 * (mm.w[f] * (u[size_t(c) * nC + P] - u[size_t(c) * nC + N]) + u[size_t(c) * nC + N]) + 0.25 * uf;
                 }
             } else uf = ub[size_t(c) * nB + f - mm.nI];
             fc[f] = ph[f] * uf;

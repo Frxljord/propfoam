@@ -48,7 +48,7 @@ public:
     DArray<double> phi;
 
 public:  // (extended __device__ lambdas require public enclosing functions)
-    enum class Conv { LinearUpwind, Upwind, Linear };
+    enum class Conv { LinearUpwind, Upwind, Linear, LUST };
     void readDictionaries(const std::string& caseDir);
     void readFields(const std::string& dir);
     void flux(const double* u, const double* ub, double* out);     // fvc::flux(U) = Sf & interpolate(U)
