@@ -53,6 +53,7 @@ public:
     // Used by default; preprocess() above is the OpenFOAM-13 route.
     void initMover(double degPerStep);
     bool ownMover() const { return bool(mover_); }
+    const Mover* mover() const { return mover_.get(); }     // static data of that mover (mover.hpp)
 
     // Build the mesh at position `step` (rotor angle step*degPerStep; any integer) into `out`.
     void setPosition(long step, Mesh& out);

@@ -18,7 +18,7 @@ build/%.o: src/%.cpp src/*.hpp
 build/test_mesh: tests/test_mesh.cpp $(HOST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-CU_SRC := src/linsolve.cu src/ldu.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/motion.cu src/f1a.cu src/acoustics.cu
+CU_SRC := src/linsolve.cu src/ldu.cu src/ofsolvers.cu src/simple.cu src/transient.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
 CU_OBJ := $(CU_SRC:src/%.cu=build/%.o)
 build/%.o: src/%.cu src/*.cuh src/*.hpp src/*.h
 	@mkdir -p build
@@ -71,3 +71,7 @@ build/gfrun_amgx_fp32_correction: tests/gfrun.cu src/amgx_pressure.cuh build/lib
 
 build/test_amgx_cheby4: tests/test_amgx_cheby4.cpp Makefile
 	$(CXX) $(CXXFLAGS) -Wno-deprecated-enum-enum-conversion -I$(AMGX)/include $< -o $@ $(AMGX_LINK)
+
+# Device mover against the host mover on a sliding-mesh case: build/test_gpumover CASE
+build/test_gpumover: tests/test_gpumover.cu build/libgf.a
+	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
