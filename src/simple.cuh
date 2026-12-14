@@ -35,6 +35,8 @@ struct CaseConfig {
     double beta1 = 0.075, beta2 = 0.0828, betaStar = 0.09, a1 = 0.31, b1 = 1.0, c1 = 10.0;
     bool decayControl = false; double kInf = 0, omegaInf = 0;
     double kMin = SMALL, omegaMin = SMALL;
+    // kOmegaSSTGamma: the gamma-transition variant. Off for plain kOmegaSST.
+    bool transition = true;
     // kOmegaSSTGamma coefficients
     double Flength = 100, ca2 = 0.06, ce2 = 50, sigmaGamma = 1, CTU1 = 100, CTU2 = 1000, CTU3 = 1;
     double CPG1 = 14.68, CPG1lim = 1.5, CPG2 = -7.34, CPG2lim = 3, CPG3 = 0, Ck = 1, CSEP = 1, ReThetacLim = 1100;
@@ -46,8 +48,12 @@ struct CaseConfig {
     double Cmu = 0.09, kappa = 0.41, E = 9.8, wfBeta1 = 0.075, blendN = 2;
     // kLowReWallFunction
     double kCeps2 = 1.9, kCk = -0.416, kBk = 8.366, kC = 11.0;
-    // forces
-    double rhoInf = 1.225; std::string forcePatch = "blade";
+    // nutUSpaldingWallFunction coefficients
+    double nutKappa = 0.41, nutE = 9.8;
+    // omegaWallFunction 'blended yes' (OpenFOAM 13): exponential blending of omega and of the production
+    bool omegaBlended = false;
+    // forces: patch names or regular expressions of the case's forces function objects (empty: the rotating walls)
+    double rhoInf = 1.225; std::vector<std::string> forcePatches; std::array<double, 3> CofR{0, 0, 0};
     // run control
     int endIter = 2000; int writeInterval = 1000;
     // ---- transient (PIMPLE). transient = ddtSchemes default Euler | backward; otherwise steady SIMPLE.
@@ -91,6 +97,7 @@ public:
 
     // forces on a patch (forces function object, rhoInf): pressure, viscous force and moments about origin
     void forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3]);
+    std::vector<std::string> forcePatchNames;   // the patches forces() sums over, resolved from cfg.forcePatches
     void write(const std::string& dir);
 
     // state (public for tests)
@@ -171,6 +178,8 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     // boundary-condition dictionaries read with each field; write() keeps them so output is restartable
     std::map<std::string, std::map<std::string, PatchFieldData>> bcDicts;
     void correctNutInitial();
+    void correctNutWall();   // wall-function values of nut after correctNut()
+    void selectForcePatches();
     void momentumAndPressure();
     void turbulence();
     void gammaEquation();

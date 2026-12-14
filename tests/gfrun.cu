@@ -24,13 +24,14 @@ using namespace gf;
 
 int main(int argc, char** argv)
 {
-    if (argc < 2 || std::string(argv[1]) == "--help") { std::fprintf(stderr, "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n"); return argc < 2 ? 2 : 0; }
+    if (argc < 2 || std::string(argv[1]) == "--help") { std::fprintf(stderr, "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n"); return argc < 2 ? 2 : 0; }
     std::string cs = argv[1], start = "0", writeDir, outDir; int iters = -1, forceEvery = 10; bool timing = false, quiet = false, coloured = false;
     std::string pSmoother; int chebyDegree = -1; double chebyRatio = -1;
     bool fixedIters = false; int probeCell = -1;
     std::string amgxConfig, pBackend;
     double degPerStep = 0; bool forcePre = false; std::string nccImage = "microfluidica/openfoam:13";
     AcousticOptions acoustic;
+    std::vector<std::string> forcePatchArgs;
     std::string moverName = "precompute";
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -66,6 +67,7 @@ int main(int argc, char** argv)
         else if (a == "--p-smoother") pSmoother = argv[++i];
         else if (a == "--cheby-degree") chebyDegree = std::stoi(argv[++i]);
         else if (a == "--cheby-ratio") chebyRatio = std::stod(argv[++i]);
+        else if (a == "--force-patch") { if (i + 1 >= argc) return 2; forcePatchArgs.push_back(argv[++i]); }
         else if (a == "--probe-cell") { if (i + 1 >= argc) return 2; probeCell = std::stoi(argv[++i]); }
         else if (a == "--fixed-iters") fixedIters = true;
         else if (a == "--deg-per-step") { if (i + 1 >= argc) { std::fprintf(stderr,"missing value for --deg-per-step\n"); return 2; } degPerStep = std::stod(argv[++i]); }
@@ -119,6 +121,7 @@ int main(int argc, char** argv)
     }
     auto T0 = std::chrono::steady_clock::now();
     CaseConfig cfg = readCaseConfig(cs);
+    if (!forcePatchArgs.empty()) cfg.forcePatches = forcePatchArgs;
     Mesh hm; hm.read(cs, cfg.zone);
     if (cfg.moving && hm.periodic.on) { std::fprintf(stderr, "periodic half domain: moving meshes are not supported (MRF only)\n"); return 2; }
     SlidingMesh sliding;
@@ -225,6 +228,8 @@ int main(int argc, char** argv)
     std::unique_ptr<Acoustics> sound;
     if (acoustic.frequency != 0 || !acoustic.observers.empty())
         sound = std::make_unique<Acoustics>(S, acoustic, iters, outDir);
+    std::string forceNames; for (const auto& n : S.forcePatchNames) forceNames += " " + n;
+    std::printf("forces on patch(es):%s\n", forceNames.c_str());
     auto t0 = std::chrono::steady_clock::now();
     int done = 0; bool conv = false;
     for (int n = 0; n < iters; ++n) {

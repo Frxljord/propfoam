@@ -4,10 +4,12 @@
 #include "simple.cuh"
 #include "fvops.cuh"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <sstream>
 
 namespace gf {
@@ -112,9 +114,10 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             if (model != "kOmegaSSTGammaIDDES") throw std::runtime_error("LESModel must be kOmegaSSTGammaIDDES, got " + model);
             if (ras.word("delta") != "IDDESDelta") throw std::runtime_error("LES delta must be IDDESDelta");
         }
-        else if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSSTGamma, got " + model);
+        else if (model == "kOmegaSST") c.transition = false;
+        else if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSST or kOmegaSSTGamma, got " + model);
         c.kMin = ras.scalarOr("kMin", SMALL); c.omegaMin = ras.scalarOr("omegaMin", SMALL);
-        const Entry* ce = ras.find(c.iddes ? "kOmegaSSTGammaIDDESCoeffs" : "kOmegaSSTGammaCoeffs");
+        const Entry* ce = ras.find(c.iddes ? "kOmegaSSTGammaIDDESCoeffs" : c.transition ? "kOmegaSSTGammaCoeffs" : "kOmegaSSTCoeffs");
         if (ce && ce->isDict()) {
             const Dict& d = *ce->dict;
             auto rd = [&](const char* k, double& v) { if (d.find(k)) v = d.scalar(k); };
@@ -191,7 +194,7 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         };
         convScheme("div(phi,k)", "grad(k)", c.kLinearUpwind, c.boundedK);
         convScheme("div(phi,omega)", "grad(omega)", c.omegaLinearUpwind, c.boundedOmega);
-        if (conv("div(phi,gammaInt)", c.boundedGamma) != "Gauss limitedLinear 1") throw std::runtime_error("div(phi,gammaInt) must be [bounded] Gauss limitedLinear 1");
+        if (c.transition && conv("div(phi,gammaInt)", c.boundedGamma) != "Gauss limitedLinear 1") throw std::runtime_error("div(phi,gammaInt) must be [bounded] Gauss limitedLinear 1");
         need("divSchemes", "div((nuEff*dev2(T(grad(U)))))", "Gauss linear");
         need("interpolationSchemes", "default", "linear");
         // non-orthogonal correction: "corrected" (unlimited, snGradLimit < 0), "limited corrected X" or "limited X" (0 <= X <= 1);
@@ -218,7 +221,7 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         Dict s = parseDictFile(caseDir + "/system/fvSolution");
         const Dict& sol = s.sub("solvers");
         c.solP = readCtl(sol, "p"); c.solU = readCtl(sol, "U"); c.solK = readCtl(sol, "k");
-        c.solOmega = readCtl(sol, "omega"); c.solGamma = readCtl(sol, "gammaInt");
+        c.solOmega = readCtl(sol, "omega"); if (c.transition) c.solGamma = readCtl(sol, "gammaInt");
         const Dict& simple = s.sub(c.transient ? "PIMPLE" : "SIMPLE");
         auto yes = [&](const char* k, bool def) {
             if (!simple.find(k)) return def;
@@ -258,6 +261,15 @@ CaseConfig readCaseConfig(const std::string& caseDir)
     // controlDict
     {
         Dict d = parseDictFile(caseDir + "/system/controlDict");
+        if (d.find("functions")) for (auto& [name, e] : d.sub("functions").entries) {
+            if (!e.isDict()) continue;
+            const Dict& f = *e.dict;
+            const std::string type = f.wordOr("type", "");
+            if ((type != "forces" && type != "forceCoeffs") || !f.find("patches")) continue;
+            for (auto& t : f.at("patches").tokens) if (t.kind == Token::WORD || t.kind == Token::STRING) c.forcePatches.push_back(t.s);
+            if (f.find("rhoInf")) c.rhoInf = f.scalar("rhoInf");
+            if (f.find("CofR")) c.CofR = f.vec("CofR");
+        }
         c.endIter = int(d.scalarOr("endTime", 2000)); c.writeInterval = int(d.scalarOr("writeInterval", 1000));
         if (c.transient) {
             c.deltaT = d.scalar("deltaT"); c.endTime = d.scalar("endTime");
@@ -505,7 +517,7 @@ static bool isNccPatch(const std::string& n) { return n.rfind("nccWall", 0) == 0
 static int8_t bcKindFor(const std::string& field, const std::string& t)
 {
     if (t == "fixedValue") return BC_FIXED;
-    if (field == "U" && (t == "noSlip" || t == "movingWallVelocity")) return BC_FIXED;
+    if (field == "U" && (t == "noSlip" || t == "movingWallVelocity" || t == "MRFnoSlip")) return BC_FIXED;
     if (t == "zeroGradient") return BC_ZEROGRAD;
     if (t == "inletOutlet") return BC_INLETOUTLET;
     if (t == "calculated") return BC_CALC;
@@ -514,6 +526,9 @@ static int8_t bcKindFor(const std::string& field, const std::string& t)
     if (field == "k" && t == "kLowReWallFunction") return BC_KLOWRE;
     if (field == "omega" && t == "omegaWallFunction") return BC_OMEGAWF;
     if (field == "nut" && t == "nutLowReWallFunction") return BC_NUTLOWRE;
+    if (field == "nut" && t == "nutUSpaldingWallFunction") return BC_NUTSPALDING;
+    // at a wall with a given velocity the pressure flux is zero, so these reduce to zero gradient
+    if (field == "p" && (t == "fixedFluxPressure" || t == "fixedFluxExtrapolatedPressure")) return BC_ZEROGRAD;
     throw std::runtime_error("unsupported boundary condition " + t + " for " + field);
 }
 
@@ -541,6 +556,7 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
     if (cfg.iddes) { fdTilda.alloc(nC); fdTilda.zero(); }
     allocMeshArrays();
     phi.alloc(nF);
+    selectForcePatches();
     readFields(caseDir + "/" + startTime);
     // wall distance field: wall fixedValue, other patches zeroGradient
     {
@@ -599,6 +615,14 @@ void Simple::readFields(const std::string& dir)
             const PatchFieldData& pf = d.patches.at(pp.name);
             const int8_t kind = bcKindFor(name, pf.type);
             std::vector<double> refv, val = pf.value;
+            if (pf.type.rfind("fixedFlux", 0) == 0)
+                for (int i = 0; i < pp.size; ++i) if (U.hkind[pp.bstart + i] != BC_FIXED) throw std::runtime_error(pf.type + " is supported only where U is fixed (" + pp.name + ")");
+            if (pf.type == "MRFnoSlip")
+                for (int i = 0; i < pp.size; ++i) if (hm.mrfFace[pp.start + i] != 1) throw std::runtime_error("MRFnoSlip: " + pp.name + " has faces outside the MRF zone");
+            if (kind == BC_NUTSPALDING) {
+                cfg.nutKappa = pf.dict.scalarOr("kappa", 0.41); cfg.nutE = pf.dict.scalarOr("E", 9.8);
+                if (pf.dict.find("maxIter") || pf.dict.find("tolerance")) throw std::runtime_error("nutUSpaldingWallFunction: maxIter and tolerance are not supported");
+            }
             if (kind == BC_INLETOUTLET) refv = fieldEntry(pf.dict.at("inletValue"), pp.size, nc);
             if (kind == BC_TOTALP) {
                 refv = fieldEntry(pf.dict.at("p0"), pp.size, nc);
@@ -609,6 +633,8 @@ void Simple::readFields(const std::string& dir)
                 if (pf.dict.wordOr("blending", "binomial") != "binomial") throw std::runtime_error("omegaWallFunction: only binomial blending supported");
                 cfg.blendN = pf.dict.scalarOr("n", 2.0); cfg.wfBeta1 = pf.dict.scalarOr("beta1", 0.075);
                 cfg.Cmu = pf.dict.scalarOr("Cmu", 0.09); cfg.kappa = pf.dict.scalarOr("kappa", 0.41); cfg.E = pf.dict.scalarOr("E", 9.8);
+                const std::string bl = pf.dict.wordOr("blended", "no");
+                cfg.omegaBlended = bl == "yes" || bl == "true" || bl == "on";
             }
             for (int i = 0; i < pp.size; ++i) {
                 const int j = pp.bstart + i; kd[j] = kind;
@@ -626,7 +652,12 @@ void Simple::readFields(const std::string& dir)
         }
         F.in.upload(in); F.b.upload(b); F.ref.upload(ref); F.kind.upload(kd); F.hkind = kd; F.vf.zero();
     };
-    load(U, "U"); load(p, "p"); load(k, "k"); load(omega, "omega"); load(nut, "nut"); load(gam, "gammaInt");
+    load(U, "U"); load(p, "p"); load(k, "k"); load(omega, "omega"); load(nut, "nut");
+    if (cfg.transition) load(gam, "gammaInt");
+    else {   // gamma = 1 everywhere is plain kOmegaSST's k equation
+        std::vector<double> in(nC, 1.0), b(nB, 1.0); std::vector<int8_t> kd(nB, BC_ZEROGRAD);
+        gam.in.upload(in); gam.b.upload(b); gam.kind.upload(kd); gam.hkind = kd;
+    }
     if (cfg.startRelabelled) relabel();
     // phi: read if present, else fvc::flux(U)
     if (!cfg.moving && std::filesystem::exists(dir + "/phi")) {
@@ -661,6 +692,7 @@ void Simple::readFields(const std::string& dir)
 // ===================================================================== turbulence helpers (device)
 struct SST {
     double alphaK1, alphaK2, alphaOmega1, alphaOmega2, gamma1, gamma2, beta1, beta2, betaStar, a1, b1, c1, nu;
+    bool transition;
     __device__ double F2(double k, double om, double y) const
     {
         const double arg2 = fmin(fmax((2.0 / betaStar) * sqrt(k) / (om * y), 500.0 * nu / (y * y * om)), 100.0);
@@ -672,6 +704,7 @@ struct SST {
         double arg1 = fmin(fmin(fmax((1.0 / betaStar) * sqrt(k) / (om * y), 500.0 * nu / (y * y * om)), (4 * alphaOmega2) * k / (CDp * (y * y))), 10.0);
         const double a2 = arg1 * arg1;
         const double f1 = tanh(a2 * a2);
+        if (!transition) return f1;
         // kOmegaSSTGamma: max(F1, F3), F3 = exp(-pow(Ry/120, 8)), Ry = y*sqrt(k)/nu
         const double Ry = y * sqrt(k) / nu;
         const double F3 = exp(-pow(Ry / 120.0, 8.0));
@@ -695,7 +728,7 @@ void Simple::correctNutInitial()
 {
     // kOmegaSST::correctNut(): nut = a1*k/max(a1*omega, b1*F23*sqrt(S2)), S2 = 2*magSqr(symm(grad(U)))
     gradField(U, gradU, gradUb);
-    DM mm = m; SST s{cfg.alphaK1, cfg.alphaK2, cfg.alphaOmega1, cfg.alphaOmega2, cfg.gamma1, cfg.gamma2, cfg.beta1, cfg.beta2, cfg.betaStar, cfg.a1, cfg.b1, cfg.c1, cfg.nu};
+    DM mm = m; SST s{cfg.alphaK1, cfg.alphaK2, cfg.alphaOmega1, cfg.alphaOmega2, cfg.gamma1, cfg.gamma2, cfg.beta1, cfg.beta2, cfg.betaStar, cfg.a1, cfg.b1, cfg.c1, cfg.nu, cfg.transition};
     const int nC = m.nC, nB = m.nB;
     const double *gi = gradU, *gb = gradUb, *ki = k.in, *kb = k.b, *oi = omega.in, *ob = omega.b, *yi = yF.in, *ybb = yF.b;
     double *ni = nut.in, *nb = nut.b; const int8_t* nk = nut.kind;
@@ -708,7 +741,37 @@ void Simple::correctNutInitial()
         if (nk[j] == BC_NUTLOWRE) { nb[j] = 0.0; return; }
         double t[9]; for (int q = 0; q < 9; ++q) t[q] = gb[size_t(q) * nB + j];
         const double S2v = 2 * magSqrSymm(t);
+        if (nk[j] == BC_NUTSPALDING) return;   // the wall function starts from its own value
         nb[j] = s.a1 * kb[j] / fmax(s.a1 * ob[j], s.b1 * s.F2(kb[j], ob[j], ybb[j]) * sqrt(S2v));
+    });
+    correctNutWall();
+}
+
+// nutUSpaldingWallFunction::calcNut: Newton iteration for u_tau on Spalding's law, seeded with the current nut
+void Simple::correctNutWall()
+{
+    DM mm = m; const int nC = m.nC, nB = m.nB;
+    const double *ui = U.in, *ub = U.b; double* nb = nut.b; const int8_t* nk = nut.kind;
+    const double nu = cfg.nu, kap = cfg.nutKappa, E = cfg.nutE;
+    forEach(nB, [=] __device__(long j) {
+        if (nk[j] != BC_NUTSPALDING) return;
+        const int f = mm.nI + int(j), P = mm.own[f];
+        const double d0 = ui[P] - ub[j], d1 = ui[nC + P] - ub[nB + j], d2 = ui[2 * nC + P] - ub[2 * nB + j];
+        const double magUp = sqrt(d0 * d0 + d1 * d1 + d2 * d2), magGradU = mm.dc[f] * magUp, y = mm.nwy[j];
+        double ut = sqrt((nb[j] + nu) * magGradU), uTau = 0.0;
+        if (ut > ROOTVSMALL) {
+            int it = 0; double err;
+            do {
+                const double kUu = fmin(kap * magUp / ut, 50.0), fkUu = exp(kUu) - 1 - kUu * (1 + 0.5 * kUu);
+                const double fn = -ut * y / nu + magUp / ut + 1.0 / E * (fkUu - 1.0 / 6.0 * kUu * (kUu * kUu));
+                const double df = y / nu + magUp / (ut * ut) + 1.0 / E * kUu * fkUu / ut;
+                const double un = ut + fn / df;
+                err = fabs((ut - un) / ut);
+                ut = un;
+            } while (ut > ROOTVSMALL && err > 0.01 && ++it < 10);
+            uTau = fmax(0.0, ut);
+        }
+        nb[j] = fmax(0.0, uTau * uTau / (magGradU + ROOTVSMALL) - nu);
     });
 }
 
@@ -1103,7 +1166,7 @@ void Simple::turbulence()
     DM mm = m; const int nC = m.nC, nB = m.nB, nI = m.nI, nF = m.nF;
     const double O0 = cfg.Omega[0], O1 = cfg.Omega[1], O2 = cfg.Omega[2], x0 = cfg.origin[0], x1 = cfg.origin[1], x2 = cfg.origin[2];
     const double nu = cfg.nu;
-    SST s{cfg.alphaK1, cfg.alphaK2, cfg.alphaOmega1, cfg.alphaOmega2, cfg.gamma1, cfg.gamma2, cfg.beta1, cfg.beta2, cfg.betaStar, cfg.a1, cfg.b1, cfg.c1, nu};
+    SST s{cfg.alphaK1, cfg.alphaK2, cfg.alphaOmega1, cfg.alphaOmega2, cfg.gamma1, cfg.gamma2, cfg.beta1, cfg.beta2, cfg.betaStar, cfg.a1, cfg.b1, cfg.c1, nu, cfg.transition};
     stage("T.start");
     // divU = fvc::div(fvc::absolute(phi, U)): absolute() only adds mesh motion, not MRF
     if (cfg.moving) {
@@ -1138,6 +1201,7 @@ void Simple::turbulence()
         double *G0 = wk1, *om0 = wk2;
         CK(cudaMemsetAsync(G0, 0, sizeof(double) * nC, curStream())); CK(cudaMemsetAsync(om0, 0, sizeof(double) * nC, curStream()));
         const double *ki = k.in, *nb = nut.b, *ui = U.in, *ub = U.b; const int8_t* okd = omega.kind;
+        const bool blended = cfg.omegaBlended; const double *Gc = G, Cmu5 = std::sqrt(cfg.Cmu), Ew = cfg.E;
         // per wall cell accumulation in face order (cells with several wall faces: sum in face order)
         forEach(nC, [=] __device__(long c) {
             double g0 = 0.0, o0 = 0.0; bool any = false;
@@ -1151,11 +1215,16 @@ void Simple::turbulence()
                 double ob;
                 if (nB_ == 2.0) ob = sqrt(omegaVis * omegaVis + omegaLog * omegaLog);
                 else ob = pow(pow(omegaVis, nB_) + pow(omegaLog, nB_), 1.0 / nB_);
-                o0 += cw * ob;
                 const double dcf = mm.dc[f];
                 const double s0 = dcf * (ub[j] - ui[c]), s1 = dcf * (ub[nB + j] - ui[nC + c]), s2_ = dcf * (ub[2 * nB + j] - ui[2 * nC + c]);
                 const double magGradUw = sqrt(s0 * s0 + s1 * s1 + s2_ * s2_);
-                g0 += cw * (nb[j] + nu) * magGradUw * Cmu25 * sqrt(kc) / (kap * y);
+                if (!blended) { o0 += cw * ob; g0 += cw * (nb[j] + nu) * magGradUw * Cmu25 * sqrt(kc) / (kap * y); continue; }
+                const double Rey = y * sqrt(kc) / nu, yPlus = Cmu25 * Rey, uPlus = (1 / kap) * log(Ew * yPlus);
+                const double lamFrac = exp(-Rey / 11), turbFrac = 1 - lamFrac;
+                const double uStar = sqrt(lamFrac * nu * magGradUw + turbFrac * Cmu5 * kc);
+                const double t = uStar * magGradUw * y / uPlus;
+                o0 += cw * (lamFrac * omegaVis + turbFrac * (uStar / (Cmu5 * kap * y)));
+                g0 += cw * (lamFrac * Gc[c] + turbFrac * (t * t) / (nu * kap * yPlus));
             }
             if (any) { G0[c] = g0; om0[c] = o0; }
         });
@@ -1349,10 +1418,14 @@ void Simple::turbulence()
         // F23() is re-evaluated with the new k, omega; S2 is the one from the start of correct()
         const double *yi = yF.in, *ybb = yF.b;
         forEach(nC, [=] __device__(long c) { ni[c] = s.a1 * ki[c] / fmax(s.a1 * oi[c], s.b1 * s.F2(ki[c], oi[c], yi[c]) * sqrt(s2[c])); });
-        forEach(nB, [=] __device__(long j) { nb[j] = nk[j] == BC_NUTLOWRE ? 0.0 : s.a1 * kb[j] / fmax(s.a1 * ob[j], s.b1 * s.F2(kb[j], ob[j], ybb[j]) * sqrt(s2b[j])); });
+        forEach(nB, [=] __device__(long j) {
+            if (nk[j] == BC_NUTSPALDING) return;
+            nb[j] = nk[j] == BC_NUTLOWRE ? 0.0 : s.a1 * kb[j] / fmax(s.a1 * ob[j], s.b1 * s.F2(kb[j], ob[j], ybb[j]) * sqrt(s2b[j]));
+        });
+        correctNutWall();
     }
     stage("T.nut");
-    gammaEquation();
+    if (cfg.transition) gammaEquation();
     TSTAGE("T.gamma");
 }
 
@@ -1492,12 +1565,41 @@ void Simple::gammaEquation()
 }
 
 // ===================================================================== forces / output
+// the patches of the case's forces function objects; without one, the walls that rotate (else every wall)
+void Simple::selectForcePatches()
+{
+    forcePatchNames.clear();
+    auto add = [&](const std::string& n) { if (std::find(forcePatchNames.begin(), forcePatchNames.end(), n) == forcePatchNames.end()) forcePatchNames.push_back(n); };
+    if (!cfg.forcePatches.empty()) {
+        for (const auto& pattern : cfg.forcePatches) {
+            int found = 0;
+            for (const auto& pp : hm.patches) {
+                if (isNccPatch(pp.name)) continue;
+                if (pp.name == pattern || std::regex_match(pp.name, std::regex(pattern))) { add(pp.name); ++found; }
+            }
+            if (!found) throw std::runtime_error("forces: no patch matches '" + pattern + "'");
+        }
+        return;
+    }
+    std::vector<std::string> walls;
+    for (const auto& pp : hm.patches) {
+        if (pp.kind != PatchKind::Wall || isNccPatch(pp.name) || !pp.size) continue;
+        walls.push_back(pp.name);
+        int rotating = 0;
+        for (int i = 0; i < pp.size; ++i) rotating += !hm.zoneCell.empty() && hm.zoneCell[hm.owner[pp.start + i]];
+        if (rotating == pp.size) add(pp.name);
+    }
+    if (forcePatchNames.empty()) forcePatchNames = walls;
+}
+
 void Simple::forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3])
 {
-    const int pid = hm.patchID(cfg.forcePatch);
-    if (pid < 0) throw std::runtime_error("force patch not found");
-    const Patch& pp = hm.patches[pid];
+    if (forcePatchNames.empty()) throw std::runtime_error("no patches to integrate forces over");
     gradField(U, wk1, fTmp3);  // boundary gradient values (grad(U) scheme)
+    for (int i = 0; i < 3; ++i) Fp[i] = Fv[i] = Mp[i] = Mv[i] = 0;
+    for (const auto& name : forcePatchNames) {
+    const Patch& pp = hm.patches[hm.patchID(name)];
+    if (!pp.size) continue;
     // Only the force patch is needed: gather its values on the device into one packed buffer (one copy, not one per
     // field and component). Per face: 9 gradU, p, nut, Sf (3), Cf (3).
     constexpr int STRIDE = 17;
@@ -1516,11 +1618,10 @@ void Simple::forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3])
     std::vector<double> h(size_t(np) * STRIDE);
     CK(cudaMemcpy(h.data(), pack.p, sizeof(double) * h.size(), cudaMemcpyDeviceToHost));
     const double rho = cfg.rhoInf;
-    for (int i = 0; i < 3; ++i) Fp[i] = Fv[i] = Mp[i] = Mv[i] = 0;
     for (int i = 0; i < pp.size; ++i) {
         const double* e = h.data() + size_t(i) * STRIDE;
         double Sf[3] = {e[11], e[12], e[13]};
-        double r[3] = {e[14], e[15], e[16]};
+        double r[3] = {e[14] - cfg.CofR[0], e[15] - cfg.CofR[1], e[16] - cfg.CofR[2]};
         double fN[3], fT[3], t[9];
         for (int d = 0; d < 3; ++d) fN[d] = rho * Sf[d] * e[9];
         for (int q = 0; q < 9; ++q) t[q] = e[q];
@@ -1531,6 +1632,7 @@ void Simple::forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3])
         for (int d = 0; d < 3; ++d) { Fp[d] += fN[d]; Fv[d] += fT[d]; }
         Mp[0] += r[1] * fN[2] - r[2] * fN[1]; Mp[1] += r[2] * fN[0] - r[0] * fN[2]; Mp[2] += r[0] * fN[1] - r[1] * fN[0];
         Mv[0] += r[1] * fT[2] - r[2] * fT[1]; Mv[1] += r[2] * fT[0] - r[0] * fT[2]; Mv[2] += r[0] * fT[1] - r[1] * fT[0];
+    }
     }
 }
 
@@ -1564,7 +1666,7 @@ void Simple::write(const std::string& dir)
     };
     out(U, "U", "volVectorField", "[0 1 -1 0 0 0 0]"); out(p, "p", "volScalarField", "[0 2 -2 0 0 0 0]");
     out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]");
-    out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
+    out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); if (cfg.transition) out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
     if (cfg.iddes) {   // diagnostics (not read back): RANS weight (zero until the first step) and filter width
         // boundary faces are last in hm.owner; on a moving mesh pp.start follows the device numbering, hm.owner does not
         auto diag = [&](DArray<double>& a, const char* name, const char* dims) {

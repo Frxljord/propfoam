@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -31,6 +32,8 @@ static int elemSize(const std::string& t)
 // ---------------------------------------------------------------- tokenizer
 struct Lexer {
     const std::string& d; size_t p; bool binary;
+    std::string dir;                  // of the file being read: #include paths are relative to it
+    std::vector<const Dict*> scope;   // enclosing dictionaries, for $variables
     Lexer(const std::string& data, size_t pos, bool bin) : d(data), p(pos), binary(bin) {}
     void skip()
     {
@@ -131,6 +134,39 @@ static void parseEntryTokens(Lexer& L, std::vector<Token>& out)
     }
 }
 
+static std::shared_ptr<Dict> parseDict(Lexer& L, bool topLevel);
+
+// #include "file": the file's entries become part of D
+static void include(Lexer& L, Dict& D, bool required)
+{
+    const Token name = L.next();
+    std::filesystem::path path(name.s);
+    if (path.is_relative()) path = std::filesystem::path(L.dir) / path;
+    if (!std::filesystem::exists(path)) { if (required) throw std::runtime_error("#include: cannot open " + path.string()); return; }
+    const std::string data = slurp(path.string());
+    Lexer in(data, 0, false); in.dir = path.parent_path().string();
+    if (!in.eof() && in.peek().s == "FoamFile") { in.next(); in.next(); parseDict(in, false); }
+    in.scope = L.scope; in.scope.push_back(&D);
+    const std::shared_ptr<Dict> inc = parseDict(in, true);
+    for (auto& e : inc->entries) D.entries.push_back(std::move(e));
+}
+
+// replace $name by the tokens of that entry, taken from D or an enclosing dictionary
+static void expand(const Lexer& L, const Dict& D, std::vector<Token>& tokens)
+{
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].kind != Token::WORD || tokens[i].s.size() < 2 || tokens[i].s[0] != '$') continue;
+        const std::string name = tokens[i].s.substr(1);
+        const Entry* e = D.find(name);
+        for (auto it = L.scope.rbegin(); !e && it != L.scope.rend(); ++it) e = (*it)->find(name);
+        if (!e || e->isDict()) throw std::runtime_error("undefined variable $" + name);
+        const std::vector<Token> value = e->tokens;
+        tokens.erase(tokens.begin() + i);
+        tokens.insert(tokens.begin() + i, value.begin(), value.end());
+        i += value.size() - 1;
+    }
+}
+
 static std::shared_ptr<Dict> parseDict(Lexer& L, bool topLevel)
 {
     auto D = std::make_shared<Dict>();
@@ -147,11 +183,12 @@ static std::shared_ptr<Dict> parseDict(Lexer& L, bool topLevel)
         else key = k.s;
         Token n = L.peek();
         Entry e;
-        if (n.isPunct('{')) { L.next(); e.dict = parseDict(L, false); }
-        else if (key.size() && key[0] == '#') { // directive: skip to end of line
+        if (n.isPunct('{')) { L.next(); L.scope.push_back(D.get()); e.dict = parseDict(L, false); L.scope.pop_back(); }
+        else if (key == "#include" || key == "#includeIfPresent") { include(L, *D, key == "#include"); continue; }
+        else if (key.size() && key[0] == '#') { // other directives: skip to end of line
             while (L.p < L.d.size() && L.d[L.p] != '\n') ++L.p; continue;
         }
-        else parseEntryTokens(L, e.tokens);
+        else { parseEntryTokens(L, e.tokens); expand(L, *D, e.tokens); }
         D->entries.emplace_back(key, std::move(e));
     }
 }
@@ -219,6 +256,7 @@ Dict parseDictFile(const std::string& path)
 {
     FoamFile F = readFoamFile(path);
     Lexer L(F.data, F.bodyStart, F.binary);
+    L.dir = std::filesystem::path(path).parent_path().string();
     return *parseDict(L, true);
 }
 

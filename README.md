@@ -137,6 +137,7 @@ Wall time, one run each. `potentialFoam` was serial.
 
 | `constant/turbulenceProperties` | Model |
 | --- | --- |
+| `simulationType RAS; RASModel kOmegaSST;` | SST, OpenFOAM v2512 `kOmegaSST` (no `gammaInt` field or scheme needed) |
 | `simulationType RAS; RASModel kOmegaSSTGamma;` | SST with the one-equation intermittency model (Menter et al. 2015) |
 | `simulationType LES; LESModel kOmegaSSTGammaIDDES;` | The same transition model in SST-IDDES (transient only) |
 
@@ -159,6 +160,21 @@ The fields are those of the RAS model (`k`, `omega`, `nut`, `gammaInt`), so a RA
 **Reference.** The same model was built as an OpenFOAM library for comparison (the library and the test-case generator are not part of this repository). On a 10,368-cell sliding-mesh case, fields agree to about 1e-8 relative in the default setup. One difference is deliberate: OpenFOAM v2512 gives cells with a wall face the wall normal of an unrelated face, which changes `delta` there. It matters only where such cells are not in RANS mode (up to 0.3% in `k` in one test).
 
 **Before using it for LES.** `div(phi,U)` supports only `linearUpwind`, which is dissipative for resolved turbulence. The model has been checked against OpenFOAM, not validated against experiment or DNS.
+
+### Wall boundary conditions
+
+- `U`: `fixedValue`, `noSlip`, `movingWallVelocity`, `MRFnoSlip`.
+- `p`: `zeroGradient`; `fixedFluxPressure` and `fixedFluxExtrapolatedPressure` where `U` is fixed.
+- `k`: `kLowReWallFunction`. `nut`: `nutLowReWallFunction`, `nutUSpaldingWallFunction`.
+- `omega`: `omegaWallFunction`, binomial blending as in v2512, or `blended yes` for the OpenFOAM 13 form.
+
+With `kOmegaSST`, `nutUSpaldingWallFunction` and `fixedFluxExtrapolatedPressure` on a 10k-cell MRF case, fields and forces matched v2512 `simpleFoam` to 1e-10 or better over 10 iterations with tightly solved linear systems. The OpenFOAM 13 `blended` form has not been compared with OpenFOAM 13.
+
+## Forces
+
+The patches are those of the `forces` function objects in `system/controlDict` (names or regular expressions), with their `rhoInf` and `CofR`. Without one, the walls in the rotating zone are used. `--force-patch NAME`, repeatable, overrides both.
+
+Dictionaries may use `#include "file"` and `$variable`.
 
 ## Half-domain periodicity
 
@@ -199,7 +215,7 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 | --- | --- |
 | `--acoustic-freq HZ` | Sampling frequency. Transient runs sample every `round(1/(HZ*deltaT))` steps. |
 | `--observer X Y Z` | Observer position [m]; repeat for more. |
-| `--acoustic-patch NAME` | Wall patch, repeatable (default: the force patch, `blade`). |
+| `--acoustic-patch NAME` | Wall patch, repeatable (default: the force patches). |
 | `--sound-speed C` | Default 343. |
 | `--acoustic-revs N` | Steady MRF only: revolutions of signal to record (default 4). |
 | `--acoustic-write-every N` | Transient: append finished samples to the CSV every N samples (default 50). |

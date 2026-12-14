@@ -45,7 +45,7 @@ Acoustics::Acoustics(Simple& s, const AcousticOptions& o, long totalSteps, const
     if (!(opt.frequency > 0)) throw std::runtime_error("acoustics: --acoustic-freq must be positive");
     if (opt.observers.empty()) throw std::runtime_error("acoustics: give at least one --observer X Y Z");
     if (!(opt.soundSpeed > 0)) throw std::runtime_error("acoustics: sound speed must be positive");
-    if (opt.patches.empty()) opt.patches = {cfg.forcePatch};
+    if (opt.patches.empty()) opt.patches = S.forcePatchNames;
     omegaMag = std::sqrt(cfg.Omega[0] * cfg.Omega[0] + cfg.Omega[1] * cfg.Omega[1] + cfg.Omega[2] * cfg.Omega[2]);
 
     // acoustic faces; each must rotate (cell in the rotating zone) or all must stand still

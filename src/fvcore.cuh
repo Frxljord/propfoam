@@ -71,9 +71,10 @@ struct DeviceMesh {
 enum BCKind : int8_t {
     BC_FIXED = 0, BC_ZEROGRAD = 1, BC_INLETOUTLET = 2, BC_PIOV = 3, BC_CALC = 4,
     BC_TOTALP = 5, BC_KLOWRE = 6, BC_OMEGAWF = 7, BC_NUTLOWRE = 8,
+    BC_NUTSPALDING = 10,   // nutUSpaldingWallFunction
     BC_SLIPMOVE = 9    // OpenFOAM-13 movingWallSlipVelocity (U only): normal velocity ref, tangential zero gradient
 };
-__host__ __device__ inline bool fixedLike(int8_t k) { return k == BC_FIXED || k == BC_TOTALP || k == BC_KLOWRE || k == BC_OMEGAWF || k == BC_NUTLOWRE; }
+__host__ __device__ inline bool fixedLike(int8_t k) { return k == BC_FIXED || k == BC_TOTALP || k == BC_KLOWRE || k == BC_OMEGAWF || k == BC_NUTLOWRE || k == BC_NUTSPALDING; }
 
 // A volume field with nComp components: internal (SoA nComp*nC) + boundary values (SoA nComp*nB)
 // + per-face BC kind, reference values (inletValue / p0, SoA) and stored valueFraction (mixed BCs).
