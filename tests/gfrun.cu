@@ -1,5 +1,5 @@
 // gfrun: run GPU CFD with FP64 AMGX pressure by default.
-// usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--post yPlus,wallShearStress,Q,lambda2|all] [--timing] [--quiet] [--coloured]
+// usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--post yPlus,wallShearStress,Q,lambda2|all|none] [--timing] [--quiet] [--coloured]
 //        [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]   (rotating cases)
 //        [--mover precompute|online|background]   mesh positions: all at startup (default), or computed on the
 //        GPU each step, blocking or one step ahead of the solver
@@ -24,6 +24,7 @@ static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--w
 struct RunOptions {
     std::string cs, start = "0", writeDir, outDir;
     std::vector<std::string> derived;   // --post
+    bool postGiven = false;
     int iters = -1, forceEvery = 10, probeCell = -1;
     bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
     std::string pBackend, amgxConfig, pSmoother;
@@ -60,7 +61,7 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--start") o.start = value();
         else if (a == "--iters") o.iters = std::stoi(value());
         else if (a == "--write") o.writeDir = value();
-        else if (a == "--post") { std::stringstream ss(value()); std::string n; while (std::getline(ss, n, ',')) if (!n.empty()) o.derived.push_back(n); }
+        else if (a == "--post") { o.postGiven = true; std::stringstream ss(value()); std::string n; while (std::getline(ss, n, ',')) if (!n.empty() && n != "none") o.derived.push_back(n); }
         else if (a == "--timing") o.timing = true;
         else if (a == "--strict-pressure") o.strictP = true;
         else if (a == "--coloured") o.coloured = true;
@@ -357,7 +358,10 @@ static int run(int argc, char** argv)
                     "xyz"[d], 2 * L.F(d), 2 * L.M(d));
     }
     if (o.timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
-    if (!o.writeDir.empty()) { S.write(o.writeDir); std::printf("fields written to %s\n", o.writeDir.c_str()); }
+    if (!o.writeDir.empty()) {
+        if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
+        S.write(o.writeDir); std::printf("fields written to %s\n", o.writeDir.c_str());
+    }
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }
 #ifdef GF_AMGX
     if (amgx) std::printf("AMGX: %d setups %.6f s | %d solves %.6f s (including vector copies) | %d stale-hierarchy retries\n", amgx->setups, amgx->setupSeconds, amgx->solves, amgx->solveSeconds, amgx->retries);
