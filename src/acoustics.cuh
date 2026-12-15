@@ -24,6 +24,7 @@ struct AcousticOptions {
     bool bdf2 = false;                           // reference solver: adjust_time_step=False
     int writeEvery = 50;                         // transient: append finished samples to acoustics.csv this often
     bool dump = false;                           // also write the sampled surface data (for offline comparison)
+    int vtk = -1;                                // ParaView time series in OUT/acoustics_paraview: -1 default (steady MRF only), 0 off, 1 on
 };
 
 // Construct before the first iteration (after enableMotion), call step() after every Simple::iterate()
@@ -49,7 +50,9 @@ public:  // (extended __device__ lambdas require public enclosing functions)
 private:
     void create(const std::vector<double>& t);
     void push(int count);
-    void flush(int end);     // append observer samples below `end` to acoustics.csv and free them on the GPU
+    void flush(int end);
+    void writeLevels();      // OUT/acoustics_levels.csv/.vtp (+ the .pvd of the time series)
+    double levelDb(int component, int o) const;     // append observer samples below `end` to acoustics.csv and free them on the GPU
     double farthest() const; // upper bound of the source-observer distance over the run
 
     Simple& S;
@@ -58,6 +61,10 @@ private:
     long steps = 0, planned = 0;
     int flushed = 0, firstRow = 0, interval = 1, window = 0;
     std::ofstream csv;
+    // Overall levels from the fluctuating pressure: running sums per observer and component (thickness, loading, total)
+    std::vector<double> sum1, sum2; long rows = 0;
+    bool vtk = false;
+    std::vector<std::pair<double, std::string>> series;   // ParaView time series entries
     int faces = 0, imageFrom = 0;                      // half domain: acoustic faces from here on are rotated copies
     double omegaMag = 0;
     std::vector<double> times;

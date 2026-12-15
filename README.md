@@ -223,7 +223,7 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 | `--acoustic-dump` | Also write sampled surface data to `OUT/acoustic_surface/`. |
 | `--no-acoustics` | Steady MRF runs predict noise by default: 100 observers on the half sphere of radius 1.88 m about the MRF origin, on the x >= 0 side, at 20 kHz. This option turns that off; any `--observer` or `--acoustic-freq` replaces the defaults. |
 
-`tools/acoustics_paraview.py CASE` turns `CASE/gf/acoustics.csv` into a ParaView time series with OASPL and thickness/loading OSPL fields. Levels use the fluctuating pressure only: the steady near-field offset of a steady load is not sound and is removed.
+`gfrun` also writes `OUT/acoustics_levels.csv` and `.vtp` (OASPL and thickness/loading OSPL per observer, dB re 20 µPa) and, for steady MRF runs, a ParaView time series `OUT/acoustics_paraview/acoustics.pvd` (`--acoustic-vtk` / `--no-acoustic-vtk` override). Levels use the fluctuating pressure over the whole record: the steady near-field offset of a steady load is not sound and is removed. The observers are points; in ParaView apply Delaunay 3D and Extract Surface to see them as a surface.
 
 ### Source motion
 

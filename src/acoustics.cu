@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 
 namespace gf {
 
@@ -172,6 +174,9 @@ void Acoustics::create(const std::vector<double>& t)
     f1a = f1a_create(&c, hc.data(), hn.data(), ha.data(), t.data(), query.data(), obs.data());
     if (!f1a) require(1);
 
+    sum1.assign(3 * opt.observers.size(), 0.0); sum2 = sum1; rows = 0;
+    vtk = opt.vtk > 0 || (opt.vtk < 0 && mode == Mode::SteadyMRF);
+    if (vtk) std::filesystem::create_directories(out + "/acoustics_paraview");
     csv.open(out + "/acoustics.csv");
     csv.precision(17);
     csv << "time_s";
@@ -285,6 +290,7 @@ void Acoustics::finish()
     if (mode != Mode::SteadyMRF) {
         if (samples) flush(samples);
         std::printf("acoustics: %d samples written to %s/acoustics.csv\n", samples, out.c_str());
+        writeLevels();
         return;
     }
     // Sources from t = 0; the record starts once sound from every face has reached every observer.
@@ -307,6 +313,74 @@ void Acoustics::finish()
     }
     std::printf("acoustics: %g samples per revolution; observer times %g to %g s written to %s/acoustics.csv\n",
                 period / dt, t[first], t.back(), out.c_str());
+    writeLevels();
+}
+
+namespace {
+// ASCII VTK PolyData with one vertex per observer. `row` holds 3 interleaved components per observer; `fields` picks them.
+void writePoints(const std::string& path, const std::vector<std::array<double, 3>>& obs,
+                 const std::vector<std::pair<const char*, int>>& fields, const std::vector<double>* row,
+                 const std::vector<std::pair<std::string, std::vector<double>>>* extra = nullptr)
+{
+    const size_t n = obs.size();
+    std::ofstream f(path);
+    f << std::setprecision(7);
+    f << "<?xml version=\"1.0\"?><VTKFile type=\"PolyData\" version=\"0.1\"><PolyData><Piece NumberOfPoints=\"" << n
+      << "\" NumberOfVerts=\"" << n << "\" NumberOfPolys=\"0\"><Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">";
+    for (const auto& x : obs) f << x[0] << ' ' << x[1] << ' ' << x[2] << ' ';
+    f << "</DataArray></Points><Verts><DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">";
+    for (size_t i = 0; i < n; ++i) f << i << ' ';
+    f << "</DataArray><DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">";
+    for (size_t i = 0; i < n; ++i) f << i + 1 << ' ';
+    f << "</DataArray></Verts><PointData>";
+    if (row)
+        for (const auto& [name, c] : fields) {
+            f << "<DataArray type=\"Float32\" Name=\"" << name << "\" format=\"ascii\">";
+            for (size_t o = 0; o < n; ++o) f << (*row)[3 * o + c] << ' ';
+            f << "</DataArray>";
+        }
+    if (extra)
+        for (const auto& [name, v] : *extra) {
+            f << "<DataArray type=\"Float32\" Name=\"" << name << "\" format=\"ascii\">";
+            for (double x : v) f << x << ' ';
+            f << "</DataArray>";
+        }
+    f << "</PointData></Piece></PolyData></VTKFile>";
+}
+} // namespace
+
+// Level of the fluctuating pressure [dB re 20 uPa]: the mean is removed because the steady near-field term of a steady
+// load (about T/(4 pi r^2)) is a constant offset, not sound.
+double Acoustics::levelDb(int c, int o) const
+{
+    const double n = double(rows), mean = sum1[3 * o + c] / n;
+    const double var = std::max(sum2[3 * o + c] / n - mean * mean, 0.0);
+    return 20 * std::log10(std::max(std::sqrt(var), 1e-12) / 20e-6);
+}
+
+void Acoustics::writeLevels()
+{
+    if (rows < 2) return;
+    const size_t nO = opt.observers.size();
+    std::ofstream f(out + "/acoustics_levels.csv");
+    f << std::setprecision(10) << "observer,x,y,z,OASPL_dB,OSPL_thickness_dB,OSPL_loading_dB\n";
+    std::vector<std::pair<std::string, std::vector<double>>> lv{{"OASPL", {}}, {"OSPL_thickness", {}}, {"OSPL_loading", {}}};
+    for (size_t o = 0; o < nO; ++o) {
+        const double v[3] = {levelDb(2, int(o)), levelDb(0, int(o)), levelDb(1, int(o))};
+        f << o << ',' << opt.observers[o][0] << ',' << opt.observers[o][1] << ',' << opt.observers[o][2] << ',' << v[0] << ',' << v[1] << ',' << v[2] << '\n';
+        for (int c = 0; c < 3; ++c) lv[c].second.push_back(v[c]);
+    }
+    writePoints(out + "/acoustics_levels.vtp", opt.observers, {}, nullptr, &lv);
+    if (vtk) {
+        std::ofstream pvd(out + "/acoustics_paraview/acoustics.pvd");
+        pvd << std::setprecision(12) << "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\"><Collection>\n";
+        for (const auto& [t, name] : series) pvd << "<DataSet timestep=\"" << t << "\" file=\"" << name << "\"/>\n";
+        pvd << "</Collection></VTKFile>\n";
+    }
+    std::printf("acoustics: OASPL %.1f to %.1f dB over %ld samples (fluctuating pressure); levels in %s/acoustics_levels.csv/.vtp%s\n",
+                [&] { double m = 1e9; for (size_t o = 0; o < nO; ++o) m = std::min(m, levelDb(2, int(o))); return m; }(),
+                [&] { double m = -1e9; for (size_t o = 0; o < nO; ++o) m = std::max(m, levelDb(2, int(o))); return m; }(),
+                rows, out.c_str(), vtk ? ", time series in acoustics_paraview/" : "");
 }
 
 void Acoustics::flush(int end)
@@ -319,11 +393,20 @@ void Acoustics::flush(int end)
     for (int k = 0; k < count; ++k) {
         if (flushed + k < firstRow) continue;
         csv << times[flushed + k];
+        std::vector<double> row(3 * size_t(nO));
         for (int o = 0; o < nO; ++o) {
             const double a = thickness[size_t(o) * count + k] / scale, b = loading[size_t(o) * count + k] / scale;
             csv << ',' << a << ',' << b << ',' << a + b;
+            const double v[3] = {a, b, a + b};
+            for (int c = 0; c < 3; ++c) { row[3 * o + c] = v[c]; sum1[3 * o + c] += v[c]; sum2[3 * o + c] += v[c] * v[c]; }
         }
         csv << '\n';
+        ++rows;
+        if (vtk) {
+            char name[32]; std::snprintf(name, sizeof name, "obs_%06ld.vtp", rows - 1);
+            writePoints(out + "/acoustics_paraview/" + name, opt.observers, {{"p_thickness", 0}, {"p_loading", 1}, {"p_total", 2}}, &row);
+            series.emplace_back(times[flushed + k], name);
+        }
     }
     csv.flush();
     if (!csv) throw std::runtime_error("acoustics: cannot write " + out + "/acoustics.csv");
