@@ -1,5 +1,5 @@
 // gfrun: run GPU CFD with FP64 AMGX pressure by default.
-// usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]
+// usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--post yPlus,wallShearStress,Q,lambda2|all] [--timing] [--quiet] [--coloured]
 //        [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]   (rotating cases)
 //        [--mover precompute|online|background]   mesh positions: all at startup (default), or computed on the
 //        GPU each step, blocking or one step ahead of the solver
@@ -15,6 +15,7 @@
 #include "cli.hpp"
 #include <cmath>
 #include <fstream>
+#include <sstream>
 using namespace gf;
 using namespace gf::cli;
 
@@ -22,6 +23,7 @@ static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--w
 
 struct RunOptions {
     std::string cs, start = "0", writeDir, outDir;
+    std::vector<std::string> derived;   // --post
     int iters = -1, forceEvery = 10, probeCell = -1;
     bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
     std::string pBackend, amgxConfig, pSmoother;
@@ -58,6 +60,7 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--start") o.start = value();
         else if (a == "--iters") o.iters = std::stoi(value());
         else if (a == "--write") o.writeDir = value();
+        else if (a == "--post") { std::stringstream ss(value()); std::string n; while (std::getline(ss, n, ',')) if (!n.empty()) o.derived.push_back(n); }
         else if (a == "--timing") o.timing = true;
         else if (a == "--strict-pressure") o.strictP = true;
         else if (a == "--coloured") o.coloured = true;
@@ -279,6 +282,7 @@ static int run(int argc, char** argv)
     applyPressureOptions(o, cfg);
     const int iters = o.iters >= 0 ? o.iters : cfg.transient ? int(std::llround((cfg.endTime - tStart) / cfg.deltaT)) : cfg.endIter - std::stoi(o.start);
     Simple S(hm, cs, o.start, cfg);
+    S.derivedFields = o.derived;
     if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }
     const int forceEvery = cfg.transient ? 1 : o.forceEvery;
     const bool amgxBackend = !o.amgxConfig.empty();

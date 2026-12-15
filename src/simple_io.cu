@@ -191,9 +191,89 @@ void Simple::addPatchForces(const Patch& pp, double Fp[3], double Fv[3], double 
     }
 }
 
+// eigenvalues of a symmetric 3x3 matrix a[9]: the middle one
+__device__ static inline double middleEigenvalue(const double* a)
+{
+    const double p1 = a[1] * a[1] + a[2] * a[2] + a[5] * a[5];
+    const double q = (a[0] + a[4] + a[8]) / 3.0;
+    if (p1 < 1e-300) {   // diagonal
+        const double lo = fmin(a[0], fmin(a[4], a[8])), hi = fmax(a[0], fmax(a[4], a[8]));
+        return 3.0 * q - lo - hi;
+    }
+    const double p2 = (a[0] - q) * (a[0] - q) + (a[4] - q) * (a[4] - q) + (a[8] - q) * (a[8] - q) + 2.0 * p1, p = sqrt(p2 / 6.0);
+    const double b00 = (a[0] - q) / p, b11 = (a[4] - q) / p, b22 = (a[8] - q) / p, b01 = a[1] / p, b02 = a[2] / p, b12 = a[5] / p;
+    const double det = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
+    const double r = fmin(1.0, fmax(-1.0, det / 2.0)), phi = acos(r) / 3.0;
+    const double e1 = q + 2.0 * p * cos(phi), e3 = q + 2.0 * p * cos(phi + 2.0943951023931953);
+    return 3.0 * q - e1 - e3;
+}
+// Q = 1/2 (tr(g)^2 - tr(g & g)) and lambda2 (middle eigenvalue of symm(g)^2 + skew(g)^2) of the velocity gradient g[9]
+__device__ static inline void vortexCriteria(const double* g, double& Q, double& lambda2)
+{
+    double S[9], W[9], A[9];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { S[3 * i + j] = 0.5 * (g[3 * i + j] + g[3 * j + i]); W[3 * i + j] = 0.5 * (g[3 * i + j] - g[3 * j + i]); }
+    double trg = g[0] + g[4] + g[8], trgg = 0;
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        trgg += g[3 * i + j] * g[3 * j + i];
+        double a = 0; for (int k = 0; k < 3; ++k) a += S[3 * i + k] * S[3 * k + j] + W[3 * i + k] * W[3 * k + j];
+        A[3 * i + j] = a;
+    }
+    Q = 0.5 * (trg * trg - trgg);
+    lambda2 = middleEigenvalue(A);
+}
+
+// yPlus, wallShearStress, Q, lambda2 from the current solution, in derivedTmp (device numbering).
+// wallShearStress: kinematic, nuEff * (n & devTwoSymm(grad U)) on wall faces with outward unit normal n (the OpenFOAM
+// wallShearStress function object, kinematic). yPlus: y u_tau / nu with u_tau = sqrt(|wallShearStress|) and y the
+// near-wall distance. Both are zero off the walls. Q and lambda2 use grad(U) per gradSchemes, boundary values from the
+// boundary gradient.
+void Simple::computeDerived()
+{
+    derivedTmp.clear();
+    if (derivedFields.empty()) return;
+    const auto want = [&](const char* n) { for (auto& d : derivedFields) if (d == n || d == "all") return true; return false; };
+    for (auto& d : derivedFields) if (d != "all" && d != "yPlus" && d != "wallShearStress" && d != "Q" && d != "lambda2")
+        throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, Q, lambda2, all)");
+    const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
+    gradField(U, wk1, fTmp3);
+    const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *nwy = dmesh.nwy.p; const double nu = cfg.nu;
+    if (want("wallShearStress") || want("yPlus")) {
+        Field& w = derivedTmp["wallShearStress"]; w.alloc(3, nC, nB);
+        Field& yp = derivedTmp["yPlus"]; yp.alloc(1, nC, nB);
+        double *wb = w.b, *yb = yp.b;
+        forEach(nB, [=] __device__(long j) {
+            const double y = nwy[j];
+            if (!(y > 0)) return;
+            double t[9]; loadTensor(gb, nB, j, t);
+            const double tr = t[0] + t[4] + t[8], nuE = nb[j] + nu; const long f = nI + j;
+            const double n[3] = {sfp[f] / msf[f], sfp[nF + f] / msf[f], sfp[2 * nF + f] / msf[f]};
+            double tau[3], mag = 0;
+            for (int d = 0; d < 3; ++d) {
+                double a = 0;
+                for (int e = 0; e < 3; ++e) a += n[e] * ((t[3 * e + d] + t[3 * d + e]) - (e == d ? (2.0 / 3.0) * tr : 0.0));
+                tau[d] = nuE * a; wb[d * nB + j] = tau[d]; mag += tau[d] * tau[d];
+            }
+            yb[j] = y * sqrt(sqrt(mag)) / nu;
+        });
+        if (!want("wallShearStress")) derivedTmp.erase("wallShearStress");
+        if (!want("yPlus")) derivedTmp.erase("yPlus");
+    }
+    if (want("Q") || want("lambda2")) {
+        Field& q = derivedTmp["Q"]; q.alloc(1, nC, nB);
+        Field& l2 = derivedTmp["lambda2"]; l2.alloc(1, nC, nB);
+        double *qi = q.in, *qb = q.b, *li = l2.in, *lb = l2.b;
+        forEach(nC, [=] __device__(long c) { double t[9]; loadTensor(gi, nC, c, t); vortexCriteria(t, qi[c], li[c]); });
+        forEach(nB, [=] __device__(long j) { double t[9]; loadTensor(gb, nB, j, t); vortexCriteria(t, qb[j], lb[j]); });
+        if (!want("Q")) derivedTmp.erase("Q");
+        if (!want("lambda2")) derivedTmp.erase("lambda2");
+    }
+    CK(cudaDeviceSynchronize());
+}
+
 void Simple::write(const std::string& dir)
 {
     std::filesystem::create_directories(dir);
+    computeDerived();   // before relabelling: the gradient operators follow the current device numbering
     // output in the numbering of the case mesh
     const bool swap = sliding && sliding->relabelled(position);
     if (swap) relabel();
@@ -211,6 +291,10 @@ void Simple::write(const std::string& dir)
     out(U, "U", "volVectorField", "[0 1 -1 0 0 0 0]"); out(p, "p", "volScalarField", "[0 2 -2 0 0 0 0]");
     out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]");
     out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); if (cfg.transition) out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
+    for (auto& [name, f] : derivedTmp)
+        out(f, name.c_str(), name == "wallShearStress" ? "volVectorField" : "volScalarField",
+            name == "wallShearStress" ? "[0 2 -2 0 0 0 0]" : name == "yPlus" ? "[0 0 0 0 0 0 0]" : "[0 0 -2 0 0 0 0]");
+    derivedTmp.clear();
     if (cfg.iddes) {   // diagnostics (not read back): RANS weight (zero until the first step) and filter width
         // boundary faces are last in hm.owner; on a moving mesh pp.start follows the device numbering, hm.owner does not
         auto diag = [&](DArray<double>& a, const char* name, const char* dims) {

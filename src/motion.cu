@@ -482,6 +482,7 @@ void Simple::relabel()
     };
     for (Field* f : {&U, &p, &k, &omega, &nut, &gam}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
     for (auto* a : {&U0, &U00, &U000, &k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &Pklim, &fdTilda}) permute(*a, cp);
+    for (auto& [name, f] : derivedTmp) { permute(f.in, cp); permute(f.b, bp); }
     permute(Ub0, bp); permute(Ub00, bp); permute(Ub000, bp);
     CK(cudaDeviceSynchronize());
 }

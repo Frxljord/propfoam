@@ -87,6 +87,10 @@ public:
     void forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3]);
     std::vector<std::string> forcePatchNames;   // the patches forces() sums over, resolved from cfg.forcePatches
     void write(const std::string& dir);
+    // post-processing fields written next to the solution: any of yPlus, wallShearStress, Q, lambda2 (or "all")
+    std::vector<std::string> derivedFields;
+    std::map<std::string, Field> derivedTmp;   // computed by computeDerived(), written and cleared by write()
+    void computeDerived();
 
     // state (public for tests)
     const Mesh& hm; DeviceMesh dmesh; DM m; CaseConfig cfg;
