@@ -22,7 +22,6 @@ struct DM {
     const int* bPatch;                 // nB
     const int8_t *zone, *mrfFace;      // nC, nF
     const double *y, *yB, *nwy;        // nC, nB, nB
-    const double* nwyOF13;             // nB: nwy by the OpenFOAM-13 nearWallDist (post-processing)
     const double* cornerW;             // nB: 1/(wall faces of owner cell), wall faces only
     __device__ double sf(int d, int f) const { return Sf[d * nF + f]; }
     __device__ double cfc(int d, int f) const { return Cf[d * nF + f]; }
@@ -42,7 +41,7 @@ struct DM {
 struct DeviceMesh {
     DArray<int> own, nei, cfs, cf, rowStart, colIdx, nzFace, bPatch;
     DArray<int8_t> nzUp, zone, mrfFace, cyc;
-    DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, nwyOF13, cornerW;
+    DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, cornerW;
     DM view{};
     void upload(const Mesh& m)
     {
@@ -51,14 +50,14 @@ struct DeviceMesh {
         nzUp.upload(m.nzUpper); zone.upload(m.zoneCell); mrfFace.upload(m.mrfFace);
         Sf.upload(m.Sf); magSf.upload(m.magSf); Cf.upload(m.Cf); C.upload(m.C); V.upload(m.V);
         w.upload(m.weights); dc.upload(m.deltaCoeffs); ndc.upload(m.nonOrthDeltaCoeffs); cv.upload(m.corrVec);
-        y.upload(m.y); yB.upload(m.yB); nwy.upload(m.nearWallY); nwyOF13.upload(m.nearWallYOF13);
+        y.upload(m.y); yB.upload(m.yB); nwy.upload(m.nearWallY);
         // omegaWallFunction cornerWeights: 1/(number of omegaWallFunction faces of the cell); all walls use it here
         std::vector<int> cnt(m.nCells, 0); std::vector<double> cw(m.nBFaces(), 0.0);
         for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) ++cnt[m.owner[p.start + i]];
         for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) { cw[p.bstart + i] = 1.0 / cnt[m.owner[p.start + i]]; }
         cornerW.upload(cw);
         view = DM{m.nCells, m.nInternalFaces, m.nFaces, m.nBFaces(), own, nei, cfs, cf, rowStart, colIdx, nzFace, nzUp,
-                  Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, nwyOF13, cornerW};
+                  Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, cornerW};
         if (m.periodic.on) {
             cyc.upload(m.periodic.face); view.cyc = cyc;
             for (int d = 0; d < 3; ++d) { view.rs[d] = m.periodic.sign[d]; view.rx[d] = m.periodic.offset[d]; }

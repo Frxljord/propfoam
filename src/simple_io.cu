@@ -226,7 +226,7 @@ __device__ static inline void vortexCriteria(const double* g, double& Q, double&
 //  wallShearStress: -devTau on the wall patches, devTau = -nuEff (n & dev2(T(grad U)) + snGrad(U)) with the boundary
 //                   gradient of grad(U) per gradSchemes, snGrad(U) = deltaCoeffs (U_wall - U_cell); kinematic
 //  yPlus:           nutWallFunction patches: nutw.yPlus() -- nutLowRe: y sqrt(nu |snGrad U|) / nu, nutUSpalding: y uTau / nu;
-//                   other walls: y sqrt(nuEff |snGrad U|) / nu; y is the OpenFOAM-13 nearWallDist (Mesh::nearWallYOF13)
+//                   other walls: y sqrt(nuEff |snGrad U|) / nu; y is the nearWallDist (Mesh::nearWallY)
 //  Q:               1/2 (tr(g)^2 - tr(g & g)) of grad(U), boundary values from the boundary gradient
 // lambda2 (middle eigenvalue of symm(g)^2 + skew(g)^2) is not an OpenFOAM function object here. All are zero off the walls
 // (Q, lambda2 excepted).
@@ -239,7 +239,7 @@ void Simple::computeDerived()
         throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, Q, lambda2, all)");
     const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
     gradField(U, wk1, fTmp3);
-    const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *ui = U.in, *ub = U.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *dcp = dmesh.dc.p, *ywall = dmesh.nwyOF13.p;
+    const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *ui = U.in, *ub = U.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *dcp = dmesh.dc.p, *ywall = dmesh.nwy.p;
     const int* own = dmesh.own.p; const int8_t* nk = nut.kind;
     const double nu = cfg.nu, kap = cfg.nutKappa, E = cfg.nutE;
     if (want("wallShearStress") || want("yPlus")) {

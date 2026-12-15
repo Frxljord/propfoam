@@ -52,7 +52,7 @@ void Mesh::read(const std::string& caseDir, const std::string& zoneName, bool wa
     if (zoneName.empty()) { zoneCell.assign(nCells, 0); mrfFace.assign(nFaces, 0); }
     else setMRF(zoneName, readCellZones(pm + "cellZones"));
     if (wallDistance) computeWallDistance();
-    else { y.assign(nCells, 0); yB.assign(nBFaces(), 0); nearWallY.assign(nBFaces(), 0); nearWallYOF13.assign(nBFaces(), 0); }
+    else { y.assign(nCells, 0); yB.assign(nBFaces(), 0); nearWallY.assign(nBFaces(), 0); }
 }
 
 // primitiveMeshTools::makeFaceCentresAndAreas / makeCellCentresAndVols, basicFvGeometryScheme
@@ -378,67 +378,6 @@ void Mesh::computeWallDistance()
         }
     }
     for (int b = 0; b < nB; ++b) if (patches[bfacePatch[b]].kind != PatchKind::Wall) yB[b] = y[owner[nInternalFaces + b]];
-    // 3) OpenFOAM-13 nearWallDist, for the post-processing only (yPlus): the meshWave distance corrected by
-    //    fvPatchDistWave::correct with FvWallInfo<wallFace> and 2 corrections, i.e. FvFaceCellWave::iterate(1) then
-    //    faceToCell(). Unlike nearWallY (v2512 cellDistFuncs::smallestDist over the point-neighbour wall faces) the
-    //    wall-adjacent cell sees its own wall faces, then those that reach it through a neighbouring cell's faces.
-    //    wallFace::update: distance to the stored wall face, kept unless the new one is smaller by more than 1 %.
-    nearWallYOF13.assign(nB, 0.0);
-    {
-        struct WI { int wall = -1; char flip = 0; double d2 = -1; };   // nearest wall face, seen through the periodic boundary?, distance^2
-        const double SMALLV = 1e-15, tol = 0.01;
-        std::vector<int> cs(nC + 1, 0);   // primitiveMesh::cells(): owner faces (ascending) then neighbour faces (ascending)
-        for (int f = 0; f < nFaces; ++f) ++cs[owner[f] + 1];
-        for (int f = 0; f < nInternalFaces; ++f) ++cs[neighbour[f] + 1];
-        for (int c = 0; c < nC; ++c) cs[c + 1] += cs[c];
-        std::vector<int> cf(cs[nC]); { std::vector<int> pp(cs.begin(), cs.end() - 1);
-            for (int f = 0; f < nFaces; ++f) cf[pp[owner[f]]++] = f;
-            for (int f = 0; f < nInternalFaces; ++f) cf[pp[neighbour[f]]++] = f; }
-        std::vector<WI> fI(nFaces), cI(nC);
-        std::vector<char> fCh(nFaces, 0), cCh(nC, 0);
-        std::vector<int> chF, chC;
-        auto per = [&](int f) { return periodic.on && periodic.face[f]; };
-        auto update = [&](WI& t, const V3& pt, int wall, char flip) {
-            const double d = faceDist(wall, flip ? periodic.rotate(pt) : pt), d2 = d * d;   // the 180 degree rotation is its own inverse
-            if (t.d2 > -SMALLV) {
-                const double diff = t.d2 - d2;
-                if (diff < 0) return false;
-                if (diff < SMALLV || (t.d2 > SMALLV && diff / t.d2 < tol)) return false;
-            }
-            t.wall = wall; t.flip = flip; t.d2 = d2; return true;
-        };
-        auto same = [&](const WI& a, int wall, char flip) { return a.d2 > -SMALLV && a.wall == wall && a.flip == flip; };
-        auto faceToCell = [&]() {
-            for (int f : chF) {
-                fCh[f] = 0;
-                for (int k = 0; k < 2; ++k) {
-                    const int c = k == 0 ? owner[f] : (f < nInternalFaces ? neighbour[f] : -1);
-                    if (c < 0) continue;
-                    const char fl = fI[f].flip ^ char(per(f) && k == 1);
-                    if (same(cI[c], fI[f].wall, fl)) continue;
-                    if (update(cI[c], CC(c), fI[f].wall, fl) && !cCh[c]) { cCh[c] = 1; chC.push_back(c); }
-                }
-            }
-            chF.clear();
-        };
-        auto cellToFace = [&]() {
-            for (int c : chC) {
-                for (int k = cs[c]; k < cs[c + 1]; ++k) {
-                    const int g = cf[k];
-                    const char fl = cI[c].flip ^ char(per(g) && c != owner[g]);
-                    if (same(fI[g], cI[c].wall, fl)) continue;
-                    if (update(fI[g], FC(g), cI[c].wall, fl) && !fCh[g]) { fCh[g] = 1; chF.push_back(g); }
-                }
-                cCh[c] = 0;
-            }
-            chC.clear();
-        };
-        for (int f : wallFaces) { fI[f] = WI{f, 0, 0.0}; fCh[f] = 1; chF.push_back(f); }
-        faceToCell();
-        if (!chC.empty()) cellToFace();   // iterate(1): one faceToCell and one cellToFace
-        faceToCell();                     // the final faceToCell() of the correction
-        for (int f : wallFaces) nearWallYOF13[f - nInternalFaces] = cI[owner[f]].d2 > -SMALLV ? std::sqrt(cI[owner[f]].d2) : 1e15;
-    }
     // IDDES filter width: maxDeltaxyz and the wall-normal face-to-face span of IDDESDelta.
     // Deliberate difference from OpenFOAM v2512: there cellDistFuncs::correctBoundaryCells stores a patch-local
     // index as a mesh face index, so cells with a wall face take the normal of an unrelated face. Used here: the
