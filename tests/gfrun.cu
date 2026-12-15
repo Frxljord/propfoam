@@ -19,7 +19,7 @@
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
     std::string cs, start = "0", writeDir, outDir;
@@ -33,6 +33,7 @@ struct RunOptions {
     std::string nccImage = "microfluidica/openfoam:13", mover = "precompute";
     std::vector<std::string> forcePatches;
     AcousticOptions acoustic;
+    bool noAcoustics = false;   // --no-acoustics: skip the default steady-MRF acoustics
 };
 
 static RunOptions parseOptions(int argc, char** argv)
@@ -51,6 +52,7 @@ static RunOptions parseOptions(int argc, char** argv)
             for (double& v : x) v = std::stod(argv[++i]);
             o.acoustic.observers.push_back(x);
         }
+        else if (a == "--no-acoustics") o.noAcoustics = true;
         else if (a == "--acoustic-bdf2") o.acoustic.bdf2 = true;
         else if (a == "--acoustic-dump") o.acoustic.dump = true;
         else if (a == "--acoustic-freq") o.acoustic.frequency = std::stod(value());
@@ -316,8 +318,37 @@ static int run(int argc, char** argv)
     Probe probe;
     if (o.probeCell >= 0) probe.open(outDir, o.probeCell, hm);
     std::unique_ptr<Acoustics> sound;
-    if (o.acoustic.frequency != 0 || !o.acoustic.observers.empty())
-        sound = std::make_unique<Acoustics>(S, o.acoustic, iters, outDir);
+    bool defaultAcoustics = false;
+    const double omegaMag = std::hypot(cfg.Omega[0], std::hypot(cfg.Omega[1], cfg.Omega[2]));
+    if (o.acoustic.frequency == 0 && o.acoustic.observers.empty() && !o.noAcoustics && !cfg.transient && !cfg.moving && cfg.mrf && omegaMag > 0) {
+        // Steady MRF run: default F1A prediction on the force patch, 100 observers evenly spread by area over the half sphere
+        // of radius 1.88 m centred on the MRF origin, on the x >= 0 side.
+        defaultAcoustics = true;
+        o.acoustic.frequency = 20000;
+        const double R = 1.88, golden = PI * (3 - std::sqrt(5.0));
+        const int nObs = 100;
+        std::array<double, 3> w, u, v;
+        w = {1, 0, 0};   // polar axis of the half sphere
+        const int kMin = std::abs(w[0]) < std::abs(w[1]) ? (std::abs(w[0]) < std::abs(w[2]) ? 0 : 2) : (std::abs(w[1]) < std::abs(w[2]) ? 1 : 2);
+        std::array<double, 3> e{0, 0, 0}; e[kMin] = 1;
+        u = {w[1] * e[2] - w[2] * e[1], w[2] * e[0] - w[0] * e[2], w[0] * e[1] - w[1] * e[0]};
+        const double un = std::hypot(u[0], std::hypot(u[1], u[2]));
+        for (double& c : u) c /= un;
+        v = {w[1] * u[2] - w[2] * u[1], w[2] * u[0] - w[0] * u[2], w[0] * u[1] - w[1] * u[0]};
+        for (int i = 0; i < nObs; ++i) {
+            const double c = (i + 0.5) / nObs, s = std::sqrt(1 - c * c), t = golden * i;
+            std::array<double, 3> x;
+            for (int k = 0; k < 3; ++k) x[k] = cfg.origin[k] + R * (c * w[k] + s * (std::cos(t) * u[k] + std::sin(t) * v[k]));
+            o.acoustic.observers.push_back(x);
+        }
+    }
+    if (o.acoustic.frequency != 0 || !o.acoustic.observers.empty()) {
+        try { sound = std::make_unique<Acoustics>(S, o.acoustic, iters, outDir); }
+        catch (const std::exception& ex) {
+            if (!defaultAcoustics) throw;
+            std::printf("default acoustics skipped: %s (use --no-acoustics to silence)\n", ex.what());
+        }
+    }
     std::string forceNames; for (const auto& n : S.forcePatchNames) forceNames += " " + n;
     std::printf("forces on patch(es):%s\n", forceNames.c_str());
     const auto t0 = std::chrono::steady_clock::now();

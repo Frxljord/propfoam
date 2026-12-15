@@ -221,6 +221,7 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 | `--acoustic-write-every N` | Transient: append finished samples to the CSV every N samples (default 50). |
 | `--acoustic-bdf2` | Second-order source derivative (default: backward Euler). |
 | `--acoustic-dump` | Also write sampled surface data to `OUT/acoustic_surface/`. |
+| `--no-acoustics` | Steady MRF runs predict noise by default: 100 observers on the half sphere of radius 1.88 m about the MRF origin, on the x >= 0 side, at 20 kHz. This option turns that off; any `--observer` or `--acoustic-freq` replaces the defaults. |
 
 ### Source motion
 
