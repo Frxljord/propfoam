@@ -3,6 +3,7 @@
 // the Gauss-Seidel sweeps). Each time step the mesh and all addressing are assembled from the static base mesh
 // and one bundle by device kernels: no files, no host mesh, no host-device transfer of mesh data.
 #include "gpumover.cuh"
+#include "levels.hpp"
 #include "simple.cuh"
 
 #include <thrust/execution_policy.h>
@@ -82,29 +83,13 @@ void motionLap(const char* name) { motionTimer.lap(name); }
 
 namespace {
 struct Rotation {
-    double o[3], a[3], c, s;
+    V3 origin, axis; double c, s;
     __device__ void apply(const double* p, double* q, bool vector) const
     {
-        double r[3];
-        for (int d = 0; d < 3; ++d) r[d] = vector ? p[d] : p[d] - o[d];
-        const double x[3] = {a[1] * r[2] - a[2] * r[1], a[2] * r[0] - a[0] * r[2], a[0] * r[1] - a[1] * r[0]};
-        const double k = (1 - c) * (a[0] * r[0] + a[1] * r[1] + a[2] * r[2]);
-        for (int d = 0; d < 3; ++d) { q[d] = c * r[d] + s * x[d] + k * a[d]; if (!vector) q[d] += o[d]; }
+        const V3 x = rotateAbout({p[0], p[1], p[2]}, origin, axis, c, s, vector);
+        for (int d = 0; d < 3; ++d) q[d] = x[d];
     }
 };
-
-// cells sorted by dependency level (cells ascending within a level)
-std::vector<int> levelOrder(const std::vector<int>& level, std::vector<int>& start)
-{
-    int n = 0;
-    for (int v : level) n = std::max(n, v + 1);
-    start.assign(n + 1, 0);
-    for (int v : level) ++start[v + 1];
-    for (int i = 0; i < n; ++i) start[i + 1] += start[i];
-    std::vector<int> fill(start.begin(), start.end() - 1), order(level.size());
-    for (int c = 0; c < int(level.size()); ++c) order[fill[level[c]]++] = c;
-    return order;
-}
 
 // Greedy colouring that stays valid however the rotor is turned. Cells of one side of the sliding interface can
 // meet any cell of the other side, so stationary interface cells only take even colours and rotating ones only odd.
@@ -193,9 +178,8 @@ void Simple::prepareGpuMotion()
                     if (k < nCp && p.cSlot[k] == f) { l[f] = p.cOwn[k]; u[f] = p.cNei[k]; ++k; }
                     else { const int bf = s.regular()[r++]; l[f] = b.owner[bf]; u[f] = b.neighbour[bf]; }
                 }
-                std::vector<int> fl(nC, 0), bl(nC, 0);
-                for (int f = 0; f < nI; ++f) fl[u[f]] = std::max(fl[u[f]], fl[l[f]] + 1);
-                for (int f = nI - 1; f >= 0; --f) bl[l[f]] = std::max(bl[l[f]], bl[u[f]] + 1);
+                std::vector<int> fl, bl;
+                dependencyLevels(nC, l, u, fl, bl);
                 fwd[i] = levelOrder(fl, fs[i]); bwd[i] = levelOrder(bl, bs[i]);
             } catch (const std::exception& e) {
 #pragma omp critical
@@ -265,7 +249,7 @@ void Simple::assembleOnGpu()
 
     Rotation R;
     const double angle = sliding->angleOfFile(file);
-    for (int k = 0; k < 3; ++k) { R.o[k] = sliding->origin()[k]; R.a[k] = sliding->axis()[k]; }
+    R.origin = sliding->origin(); R.axis = sliding->axis();
     R.c = std::cos(angle); R.s = std::sin(angle);
 
     int *own = d.own, *nei = d.nei, *base = faceBase;
@@ -497,8 +481,8 @@ void Simple::relabel()
         forEach(n, [=] __device__(long i) { for (int c = 0; c < nComp; ++c) d[c * n + q[i]] = s[c * n + i]; });
     };
     for (Field* f : {&U, &p, &k, &omega, &nut, &gam}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
-    for (auto* a : {&U0, &U00, &k0, &k00, &om0, &om00, &ga0, &ga00, &Pklim, &fdTilda}) permute(*a, cp);
-    permute(Ub0, bp); permute(Ub00, bp);
+    for (auto* a : {&U0, &U00, &U000, &k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &Pklim, &fdTilda}) permute(*a, cp);
+    permute(Ub0, bp); permute(Ub00, bp); permute(Ub000, bp);
     CK(cudaDeviceSynchronize());
 }
 

@@ -84,7 +84,6 @@ public:
 
     // face index in the base mesh for each face of the current mesh; -1 for coupled / interface boundary faces
     const std::vector<int>& baseFace() const { return baseFace_; }
-    int nPositions() const { return nPos_; }
     NccStats stats;
 
 private:
@@ -104,6 +103,7 @@ private:
     std::vector<double> sweptInternal_, sweptBoundary_;   // swept volume per step: regular faces, base boundary faces
     std::vector<double> sweptNow_;                        // all faces of the current mesh
     V3 rotate(const V3& p, double angle, bool vector) const;
+    void setStepAngle(double degPerStep);   // position count and rotor symmetry
     void writeSplitCase(const std::string& dir, double degPerStep, int nSteps) const;
     void loadSwept();
 };

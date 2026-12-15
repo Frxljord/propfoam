@@ -4,6 +4,8 @@
 #include "gpumover.cuh"
 #include "mover.hpp"
 
+#include <cub/cub.cuh>
+
 #include <chrono>
 #include <cstdio>
 
@@ -13,13 +15,6 @@ namespace {
 
 struct Pair { int r, s; V3 S, centre; double flux; };
 struct Bins { const int *start[3], *bins[3]; };
-
-__device__ inline V3 turnAbout(const V3& p, const V3& o, const V3& axis, double c, double s, bool vector)
-{
-    const V3 r = vector ? p : sub(p, o);
-    const V3 q = add(add(mul(c, r), mul(s, cross(axis, r))), mul((1 - c) * dot(axis, r), axis));
-    return vector ? q : add(q, o);
-}
 
 template<class T>
 __device__ inline int lowerBound(const T* a, int n, T v)
@@ -234,7 +229,7 @@ void GpuMoverData::geometry(int file, GpuPosition& out)
     forEach(nCand, [=] __device__(long i) {
         const int r = int(cand[i] >> 32), s = int(cand[i] & 0xffffffffu);
         const Face2 F = turnFace(ro[r], turn, ct, st);
-        const V3 turned = turnAbout(ro[r].S, o, ax, ca, sa, true);
+        const V3 turned = rotateAbout(ro[r].S, o, ax, ca, sa, true);
         P2 a[8]; Pair q; q.r = r; q.s = s;
         if (!overlapFaces(a, F, sta[s], turned, q.S, q.centre, q.flux)) return;
         cp[i] = q; flag[i] = 1;
@@ -275,8 +270,8 @@ void GpuMoverData::geometry(int file, GpuPosition& out)
         V3 S, orig, rel; double flux;
         if (stationary) { orig = F.S; S = add(F.S, sS[j]); rel = F.Cf; flux = wS[j]; }
         else {
-            orig = turnAbout(F.S, o, ax, ca, sa, true);
-            rel = sub(turnAbout(add(F.Cf, o), o, ax, ca, sa, false), o);
+            orig = rotateAbout(F.S, o, ax, ca, sa, true);
+            rel = sub(rotateAbout(add(F.Cf, o), o, ax, ca, sa, false), o);
             S = sub(orig, sR[j - n]); flux = F.swept - wR[j - n];
         }
         if (!(mag(S) > 1e-12 * mag(orig))) S = mul(1e-12, orig);

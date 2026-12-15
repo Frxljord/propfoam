@@ -17,8 +17,21 @@ template<class Real> class AmgxPressureT {
     DArray<Real> values,signedB,convertedX;
     int n,nnz; bool ready=false,current=false;
     static void check(AMGX_RC rc) { if(rc!=AMGX_RC_OK) { char msg[4096]; AMGX_get_error_string(rc,msg,sizeof msg); throw std::runtime_error(msg); } }
+    // matrix, vectors and solver; recreated when the face addressing changes (full setup at the next solve)
+    void createSystem() {
+        check(AMGX_matrix_create(&matrix,resources,mode));
+        check(AMGX_vector_create(&rhs,resources,mode));
+        check(AMGX_vector_create(&solution,resources,mode));
+        check(AMGX_solver_create(&solver,resources,mode,cfg));
+        ready=current=false;
+    }
+    void destroySystem() {
+        AMGX_solver_destroy(solver); AMGX_vector_destroy(solution); AMGX_vector_destroy(rhs); AMGX_matrix_destroy(matrix);
+    }
 public:
     double setupSeconds=0,solveSeconds=0; int setups=0,solves=0;
+    bool strict=false;      // --strict-pressure: a solve that misses the OpenFOAM tolerance throws (default: warn once, continue)
+    long unmet=0;           // solves that missed the OpenFOAM tolerance without strict
     bool timeStats=false;   // --timing: device-synchronised phase timers (a sync each; off otherwise)
     // GF_AMGX_RESETUP_EVERY=N: rebuild the AMG hierarchy (AMGX_solver_resetup) only on every N-th outer iteration.
     // Other outer iterations replace the coefficients and reuse the stale hierarchy as a preconditioner; the
@@ -36,29 +49,17 @@ public:
         char params[128]; std::snprintf(params,sizeof params,"config_version=2, main:max_iters=%d",ctl.maxIter);
         check(AMGX_config_add_parameters(&cfg,params));
         check(AMGX_resources_create_simple(&resources,cfg));
-        check(AMGX_matrix_create(&matrix,resources,mode));
-        check(AMGX_vector_create(&rhs,resources,mode));
-        check(AMGX_vector_create(&solution,resources,mode));
-        check(AMGX_solver_create(&solver,resources,mode,cfg));
+        createSystem();
         pattern(m);
     }
     // new face addressing (moving mesh): fresh AMGX matrix and solver, full setup at the next solve
     void rebind(const Mesh&m) {
-        AMGX_solver_destroy(solver); AMGX_vector_destroy(solution); AMGX_vector_destroy(rhs); AMGX_matrix_destroy(matrix);
-        check(AMGX_matrix_create(&matrix,resources,mode));
-        check(AMGX_vector_create(&rhs,resources,mode));
-        check(AMGX_vector_create(&solution,resources,mode));
-        check(AMGX_solver_create(&solver,resources,mode,cfg));
-        ready=current=false; nnz=n+2*m.nInternalFaces; pattern(m);
+        destroySystem(); createSystem();
+        nnz=n+2*m.nInternalFaces; pattern(m);
     }
     // the same pattern built on the device from the device mesh (moving mesh on the GPU)
     void rebind(const DM&m) {
-        AMGX_solver_destroy(solver); AMGX_vector_destroy(solution); AMGX_vector_destroy(rhs); AMGX_matrix_destroy(matrix);
-        check(AMGX_matrix_create(&matrix,resources,mode));
-        check(AMGX_vector_create(&rhs,resources,mode));
-        check(AMGX_vector_create(&solution,resources,mode));
-        check(AMGX_solver_create(&solver,resources,mode,cfg));
-        ready=current=false;
+        destroySystem(); createSystem();
         const int nOff=2*m.nI;
         faces.alloc(nOff); sortedCols.alloc(nOff); rows.alloc(n+1);
         const int *row=m.rowStart,*col=m.colIdx,*nz=m.nzFace;
@@ -98,7 +99,7 @@ public:
         values.alloc(nnz); signedB.alloc(n);
         if constexpr(std::is_same_v<Real,float>) convertedX.alloc(n);
     }
-    ~AmgxPressureT() { AMGX_solver_destroy(solver); AMGX_vector_destroy(solution); AMGX_vector_destroy(rhs); AMGX_matrix_destroy(matrix); AMGX_resources_destroy(resources); AMGX_config_destroy(cfg); AMGX_finalize_plugins(); AMGX_finalize(); }
+    ~AmgxPressureT() { destroySystem(); AMGX_resources_destroy(resources); AMGX_config_destroy(cfg); AMGX_finalize_plugins(); AMGX_finalize(); }
     Perf solve(const double*d,const double*up,const double*b,double*x,const SolverCtl&ctl,bool reuse) {
         if(ctl.minIter!=0) throw std::runtime_error("AMGX adapter requires pressure minIter=0");
         if(!reuse) { current=false; ++outer; }
@@ -167,7 +168,8 @@ public:
         if(status!=AMGX_SOLVE_SUCCESS||!std::isfinite(fin)||!(fin<target)) {
             if(staleHierarchy&&!retry) { ++retries; continue; }
             char msg[256]; std::snprintf(msg,sizeof msg,"AMGX did not meet OpenFOAM pressure tolerance: status=%d true_residual=%.9e target=%.9e",int(status),fin,target);
-            throw std::runtime_error(msg);
+            if(strict||!std::isfinite(fin)) throw std::runtime_error(msg);
+            if(unmet++==0) std::fprintf(stderr,"warning: %s (continuing; --strict-pressure makes this an error)\n",msg);
         }
         return {init,fin,it};
         }

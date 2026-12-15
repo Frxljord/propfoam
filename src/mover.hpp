@@ -7,21 +7,7 @@
 #include <cmath>
 #include <vector>
 
-#ifdef __CUDACC__
-#define GF_HD __host__ __device__
-#else
-#define GF_HD
-#endif
-
 namespace gf {
-
-constexpr double PI = 3.14159265358979323846;
-GF_HD inline V3 sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
-GF_HD inline V3 add(const V3& a, const V3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
-GF_HD inline V3 mul(double s, const V3& a) { return {s * a[0], s * a[1], s * a[2]}; }
-GF_HD inline double dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-GF_HD inline V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
-GF_HD inline double mag(const V3& a) { return std::sqrt(dot(a, a)); }
 
 struct P2 { double u, v; };
 GF_HD inline double orient(const P2& a, const P2& b, const P2& c) { return (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u); }

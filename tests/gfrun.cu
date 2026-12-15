@@ -12,197 +12,172 @@
 //   [--acoustic-revs N (steady MRF)] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]
 #include "../src/simple.cuh"
 #include "../src/acoustics.cuh"
-#ifdef GF_AMGX
-#include "../src/amgx_pressure.cuh"
-#endif
-#include <chrono>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
+#include "cli.hpp"
 #include <cmath>
+#include <fstream>
 using namespace gf;
+using namespace gf::cli;
 
-int main(int argc, char** argv)
-{
-    if (argc < 2 || std::string(argv[1]) == "--help") { std::fprintf(stderr, "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n"); return argc < 2 ? 2 : 0; }
-    std::string cs = argv[1], start = "0", writeDir, outDir; int iters = -1, forceEvery = 10; bool timing = false, quiet = false, coloured = false;
-    std::string pSmoother; int chebyDegree = -1; double chebyRatio = -1;
-    bool fixedIters = false; int probeCell = -1;
-    std::string amgxConfig, pBackend;
-    double degPerStep = 0; bool forcePre = false; std::string nccImage = "microfluidica/openfoam:13";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]]\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+
+struct RunOptions {
+    std::string cs, start = "0", writeDir, outDir;
+    int iters = -1, forceEvery = 10, probeCell = -1;
+    bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
+    std::string pBackend, amgxConfig, pSmoother;
+    int chebyDegree = -1; double chebyRatio = -1;
+    double degPerStep = 0;
+    std::string nccImage = "microfluidica/openfoam:13", mover = "precompute";
+    std::vector<std::string> forcePatches;
     AcousticOptions acoustic;
-    std::vector<std::string> forcePatchArgs;
-    std::string moverName = "precompute";
+};
+
+static RunOptions parseOptions(int argc, char** argv)
+{
+    RunOptions o;
+    o.cs = argv[1];
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) throw UsageError("missing value for " + a);
+            return argv[++i];
+        };
         if (a == "--observer") {
-            if (i + 3 >= argc) { std::fprintf(stderr, "--observer needs X Y Z\n"); return 2; }
+            if (i + 3 >= argc) throw UsageError("--observer needs X Y Z");
             std::array<double, 3> x;
             for (double& v : x) v = std::stod(argv[++i]);
-            acoustic.observers.push_back(x); continue;
+            o.acoustic.observers.push_back(x);
         }
-        if (a == "--acoustic-bdf2") { acoustic.bdf2 = true; continue; }
-        if (a == "--acoustic-dump") { acoustic.dump = true; continue; }
-        if (a == "--acoustic-freq" || a == "--acoustic-patch" || a == "--sound-speed" || a == "--acoustic-revs" || a == "--acoustic-write-every") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
-            const std::string v = argv[++i];
-            if (a == "--acoustic-freq") acoustic.frequency = std::stod(v);
-            else if (a == "--acoustic-patch") acoustic.patches.push_back(v);
-            else if (a == "--sound-speed") acoustic.soundSpeed = std::stod(v);
-            else if (a == "--acoustic-write-every") acoustic.writeEvery = std::stoi(v);
-            else acoustic.revolutions = std::stod(v);
-            continue;
-        }
-        if ((a == "--p-smoother" || a == "--cheby-degree" || a == "--cheby-ratio") && i + 1 >= argc) {
-            std::fprintf(stderr, "missing value for %s\n", a.c_str()); return 2;
-        }
-        if (a == "--start") start = argv[++i];
-        else if (a == "--iters") iters = std::stoi(argv[++i]);
-        else if (a == "--write") writeDir = argv[++i];
-        else if (a == "--timing") timing = true;
-        else if (a == "--coloured") coloured = true;
-        else if (a == "--quiet") quiet = true;
-        else if (a == "--out") outDir = argv[++i];
-        else if (a == "--forces-every") forceEvery = std::stoi(argv[++i]);
-        else if (a == "--p-smoother") pSmoother = argv[++i];
-        else if (a == "--cheby-degree") chebyDegree = std::stoi(argv[++i]);
-        else if (a == "--cheby-ratio") chebyRatio = std::stod(argv[++i]);
-        else if (a == "--force-patch") { if (i + 1 >= argc) return 2; forcePatchArgs.push_back(argv[++i]); }
-        else if (a == "--probe-cell") { if (i + 1 >= argc) return 2; probeCell = std::stoi(argv[++i]); }
-        else if (a == "--fixed-iters") fixedIters = true;
-        else if (a == "--deg-per-step") { if (i + 1 >= argc) { std::fprintf(stderr,"missing value for --deg-per-step\n"); return 2; } degPerStep = std::stod(argv[++i]); }
-        else if (a == "--preprocess-again") forcePre = true;
-        else if (a == "--mover") { if (i + 1 >= argc) { std::fprintf(stderr,"missing value for --mover\n"); return 2; } moverName = argv[++i]; }
-        else if (a == "--of13-image") { if (i + 1 >= argc) return 2; nccImage = argv[++i]; }
-        else if (a == "--p-backend") {
-            if (i + 1 >= argc) { std::fprintf(stderr,"missing pressure backend\n"); return 2; }
-            pBackend = argv[++i];
-        }
-        else if (a == "--amgx-config") {
-            if (i + 1 >= argc) { std::fprintf(stderr,"missing AMGX config\n"); return 2; }
-            amgxConfig = argv[++i];
-        }
+        else if (a == "--acoustic-bdf2") o.acoustic.bdf2 = true;
+        else if (a == "--acoustic-dump") o.acoustic.dump = true;
+        else if (a == "--acoustic-freq") o.acoustic.frequency = std::stod(value());
+        else if (a == "--acoustic-patch") o.acoustic.patches.push_back(value());
+        else if (a == "--sound-speed") o.acoustic.soundSpeed = std::stod(value());
+        else if (a == "--acoustic-write-every") o.acoustic.writeEvery = std::stoi(value());
+        else if (a == "--acoustic-revs") o.acoustic.revolutions = std::stod(value());
+        else if (a == "--start") o.start = value();
+        else if (a == "--iters") o.iters = std::stoi(value());
+        else if (a == "--write") o.writeDir = value();
+        else if (a == "--timing") o.timing = true;
+        else if (a == "--strict-pressure") o.strictP = true;
+        else if (a == "--coloured") o.coloured = true;
+        else if (a == "--quiet") o.quiet = true;
+        else if (a == "--out") o.outDir = value();
+        else if (a == "--forces-every") o.forceEvery = std::stoi(value());
+        else if (a == "--p-smoother") o.pSmoother = value();
+        else if (a == "--cheby-degree") o.chebyDegree = std::stoi(value());
+        else if (a == "--cheby-ratio") o.chebyRatio = std::stod(value());
+        else if (a == "--force-patch") o.forcePatches.push_back(value());
+        else if (a == "--probe-cell") o.probeCell = std::stoi(value());
+        else if (a == "--fixed-iters") o.fixedIters = true;
+        else if (a == "--deg-per-step") o.degPerStep = std::stod(value());
+        else if (a == "--preprocess-again") o.forcePre = true;
+        else if (a == "--mover") o.mover = value();
+        else if (a == "--of13-image") o.nccImage = value();
+        else if (a == "--p-backend") o.pBackend = value();
+        else if (a == "--amgx-config") o.amgxConfig = value();
     }
-    if (moverName != "precompute" && moverName != "online" && moverName != "background") { std::fprintf(stderr,"unknown --mover: %s\n",moverName.c_str()); return 2; }
+    if (o.mover != "precompute" && o.mover != "online" && o.mover != "background") throw UsageError("unknown --mover: " + o.mover);
+    return o;
+}
+
+// the pressure backend and what it implies for the smoother and the AMGX configuration
+static void resolvePressureBackend(RunOptions& o)
+{
+    std::string& backend = o.pBackend;
     // Preserve explicit native-smoother experiments when the default changes.
-    if (pBackend.empty()) {
-        if (!amgxConfig.empty()) pBackend = "amgx";
-        else if (!pSmoother.empty()) pBackend = "native";
+    if (backend.empty()) {
+        if (!o.amgxConfig.empty()) backend = "amgx";
+        else if (!o.pSmoother.empty()) backend = "native";
 #ifdef GF_DEFAULT_AMGX
-        else pBackend = "amgx";
+        else backend = "amgx";
 #else
-        else pBackend = "native";
+        else backend = "native";
 #endif
     }
-    if (pBackend != "amgx" && pBackend != "exact" && pBackend != "chebyshev" && pBackend != "native") {
-        std::fprintf(stderr,"unknown pressure backend: %s\n",pBackend.c_str()); return 2;
+    if (backend != "amgx" && backend != "exact" && backend != "chebyshev" && backend != "native") throw UsageError("unknown pressure backend: " + backend);
+    if ((backend == "amgx" && !o.pSmoother.empty()) || (backend != "amgx" && !o.amgxConfig.empty()))
+        throw UsageError("AMGX configuration and native pressure smoother/backend options conflict");
+    if (backend == "amgx" && (o.chebyDegree != -1 || o.chebyRatio != -1))
+        throw UsageError("native Chebyshev controls require --p-backend chebyshev; configure AMGX through --amgx-config");
+    if (backend == "exact") o.pSmoother = "DICGaussSeidel";
+    if (backend == "chebyshev") {
+        o.pSmoother = "Chebyshev";
+        if (o.chebyDegree == -1) o.chebyDegree = 3;
+        if (o.chebyRatio == -1) o.chebyRatio = 10;
     }
-    if ((pBackend == "amgx" && !pSmoother.empty()) || (pBackend != "amgx" && !amgxConfig.empty())) {
-        std::fprintf(stderr,"AMGX configuration and native pressure smoother/backend options conflict\n"); return 2;
-    }
-    if (pBackend == "amgx" && (chebyDegree != -1 || chebyRatio != -1)) {
-        std::fprintf(stderr,"native Chebyshev controls require --p-backend chebyshev; configure AMGX through --amgx-config\n"); return 2;
-    }
-    if (pBackend == "exact") pSmoother = "DICGaussSeidel";
-    if (pBackend == "chebyshev") {
-        pSmoother = "Chebyshev";
-        if (chebyDegree == -1) chebyDegree = 3;
-        if (chebyRatio == -1) chebyRatio = 10;
-    }
-    if (pBackend == "amgx" && amgxConfig.empty()) {
-        const auto executable = std::filesystem::read_symlink("/proc/self/exe");
-        amgxConfig = (executable.parent_path().parent_path()/"configs/amgx_pressure_fp64.json").string();
-    }
+    if (backend == "amgx") {
+        if (o.amgxConfig.empty()) o.amgxConfig = defaultAmgxConfig();
 #ifndef GF_AMGX
-    if (pBackend == "amgx") { std::fprintf(stderr,"build gfrun for AMGX support\n"); return 2; }
+        throw UsageError("build gfrun for AMGX support");
 #endif
-    if (pBackend == "amgx" && !std::filesystem::is_regular_file(amgxConfig)) {
-        std::fprintf(stderr,"AMGX configuration not found: %s\n",amgxConfig.c_str()); return 2;
+        requireAmgxConfig(o.amgxConfig);
     }
-    auto T0 = std::chrono::steady_clock::now();
-    CaseConfig cfg = readCaseConfig(cs);
-    if (!forcePatchArgs.empty()) cfg.forcePatches = forcePatchArgs;
-    Mesh hm; hm.read(cs, cfg.zone);
-    if (cfg.moving && hm.periodic.on) { std::fprintf(stderr, "periodic half domain: moving meshes are not supported (MRF only)\n"); return 2; }
-    SlidingMesh sliding;
-    const double t_start = std::stod(start);
-    long startPosition = 0;
-    if (!cfg.moving && degPerStep != 0) { std::fprintf(stderr, "--deg-per-step needs a rotating case (constant/dynamicMeshDict)\n"); return 2; }
-    if (cfg.moving) {
-        const double om = std::sqrt(cfg.Omega[0]*cfg.Omega[0] + cfg.Omega[1]*cfg.Omega[1] + cfg.Omega[2]*cfg.Omega[2]);
-        const double fromDt = om * cfg.deltaT * 180 / std::acos(-1.0);
-        if (degPerStep == 0) {   // from controlDict deltaT, if that is a whole fraction of a revolution
-            const double n = std::round(360 / fromDt);
-            if (!(n >= 1) || std::fabs(360 / n - fromDt) > 1e-6 * fromDt) {
-                std::fprintf(stderr, "deltaT %g is %g deg per step, which does not divide 360; choose with --deg-per-step\n", cfg.deltaT, fromDt); return 2;
-            }
-            degPerStep = 360 / n;
+}
+
+// Rotating case: sets the time step from the angle per step, prepares the sliding mesh and moves it (and the
+// case's cell and face numbering) to the start time. Returns the start position in steps.
+static long setUpRotation(const RunOptions& o, double tStart, CaseConfig& cfg, Mesh& hm, SlidingMesh& sliding)
+{
+    double degPerStep = o.degPerStep;
+    const double om = mag(cfg.Omega);
+    const double fromDt = om * cfg.deltaT * 180 / PI;
+    if (degPerStep == 0) {   // from controlDict deltaT, if that is a whole fraction of a revolution
+        const double n = std::round(360 / fromDt);
+        if (!(n >= 1) || std::fabs(360 / n - fromDt) > 1e-6 * fromDt) {
+            char msg[256]; std::snprintf(msg, sizeof msg, "deltaT %g is %g deg per step, which does not divide 360; choose with --deg-per-step", cfg.deltaT, fromDt);
+            throw UsageError(msg);
         }
-        if (!(degPerStep > 0)) { std::fprintf(stderr, "--deg-per-step must be positive\n"); return 2; }
-        cfg.deltaT = degPerStep * std::acos(-1.0) / 180 / om;
-        std::printf("rotating zone %s: %g rad/s, %g deg per step -> deltaT %.10g s (%g steps per revolution)\n",
-                    cfg.zone.c_str(), om, degPerStep, cfg.deltaT, 360 / degPerStep);
-        startPosition = std::llround(t_start / cfg.deltaT);
-        if (std::fabs(startPosition * cfg.deltaT - t_start) > 1e-6 * cfg.deltaT) { std::fprintf(stderr, "start time %g is not a whole number of steps\n", t_start); return 2; }
-        const auto root = std::filesystem::read_symlink("/proc/self/exe").parent_path().parent_path();
-        char tag[64]; std::snprintf(tag, sizeof tag, "/gf/ncc_%gdeg", degPerStep);
-        sliding.init(hm, cfg.origin, cfg.Omega);
-        if (std::getenv("GF_OF13_MOVER")) sliding.preprocess(cs + tag, degPerStep, (root / "tools").string(), (root / "build").string(), nccImage, forcePre);
-        else sliding.initMover(degPerStep);
-        sliding.setPosition(startPosition, hm);
-        if (!sliding.cellPerm().empty()) {
-            const int nBaseI = sliding.base().nInternalFaces, nBold = sliding.base().nBFaces();
-            cfg.cellPerm = sliding.cellPerm();
-            cfg.bfacePerm.resize(hm.nBFaces());
-            for (int j = 0; j < hm.nBFaces(); ++j) cfg.bfacePerm[j] = j < nBold ? sliding.facePerm()[nBaseI + j] - nBaseI : j;
-        }
-        cfg.startRelabelled = sliding.relabelled(startPosition);
-        std::printf("NCC at start: %d coupled faces, uncovered area %.3g%% of the interface\n", sliding.stats.nCouples, 100 * sliding.stats.uncovered);
-        if (sliding.stats.uncovered > 0.01) std::printf("WARNING: over 1%% of the interface is uncovered; the zone boundary should be a surface of revolution\n");
+        degPerStep = 360 / n;
     }
-    cfg.startTime = t_start;
-    // the pressure backend applies to every pressure solve: p, and in transient runs also pFinal and pcorr
+    if (!(degPerStep > 0)) throw UsageError("--deg-per-step must be positive");
+    cfg.deltaT = degPerStep * PI / 180 / om;
+    std::printf("rotating zone %s: %g rad/s, %g deg per step -> deltaT %.10g s (%g steps per revolution)\n",
+                cfg.zone.c_str(), om, degPerStep, cfg.deltaT, 360 / degPerStep);
+    const long startPosition = std::llround(tStart / cfg.deltaT);
+    if (std::fabs(startPosition * cfg.deltaT - tStart) > 1e-6 * cfg.deltaT) {
+        char msg[128]; std::snprintf(msg, sizeof msg, "start time %g is not a whole number of steps", tStart);
+        throw UsageError(msg);
+    }
+    const auto root = repoRoot();
+    char tag[64]; std::snprintf(tag, sizeof tag, "/gf/ncc_%gdeg", degPerStep);
+    sliding.init(hm, cfg.origin, cfg.Omega);
+    if (std::getenv("GF_OF13_MOVER")) sliding.preprocess(o.cs + tag, degPerStep, (root / "tools").string(), (root / "build").string(), o.nccImage, o.forcePre);
+    else sliding.initMover(degPerStep);
+    sliding.setPosition(startPosition, hm);
+    if (!sliding.cellPerm().empty()) {
+        const int nBaseI = sliding.base().nInternalFaces, nBold = sliding.base().nBFaces();
+        cfg.cellPerm = sliding.cellPerm();
+        cfg.bfacePerm.resize(hm.nBFaces());
+        for (int j = 0; j < hm.nBFaces(); ++j) cfg.bfacePerm[j] = j < nBold ? sliding.facePerm()[nBaseI + j] - nBaseI : j;
+    }
+    cfg.startRelabelled = sliding.relabelled(startPosition);
+    std::printf("NCC at start: %d coupled faces, uncovered area %.3g%% of the interface\n", sliding.stats.nCouples, 100 * sliding.stats.uncovered);
+    if (sliding.stats.uncovered > 0.01) std::printf("WARNING: over 1%% of the interface is uncovered; the zone boundary should be a surface of revolution\n");
+    return startPosition;
+}
+
+// the pressure options apply to every pressure solve: p, and in transient runs also pFinal and pcorr
+static void applyPressureOptions(const RunOptions& o, CaseConfig& cfg)
+{
     std::vector<SolverCtl*> pressureCtls{&cfg.solP};
     if (cfg.transient) { pressureCtls.push_back(&cfg.solPFinal); pressureCtls.push_back(&cfg.solPcorr); }
     for (SolverCtl* c : pressureCtls) {
         // Chebyshev is a GAMG smoother: other solver entries (e.g. PCG for pcorr) take p's GAMG settings
-        if (pSmoother == "Chebyshev" && c->name != "GAMG" && cfg.solP.name == "GAMG") {
+        if (o.pSmoother == "Chebyshev" && c->name != "GAMG" && cfg.solP.name == "GAMG") {
             SolverCtl g = cfg.solP; g.tol = c->tol; g.relTol = c->relTol; g.maxIter = c->maxIter; g.minIter = c->minIter; *c = g;
         }
-        if (!pSmoother.empty()) c->smoother = pSmoother;
-        if (chebyDegree != -1) c->chebyDegree = chebyDegree;
-        if (chebyRatio != -1) c->chebyRatio = chebyRatio;
+        if (!o.pSmoother.empty()) c->smoother = o.pSmoother;
+        if (o.chebyDegree != -1) c->chebyDegree = o.chebyDegree;
+        if (o.chebyRatio != -1) c->chebyRatio = o.chebyRatio;
     }
-    if (iters < 0) iters = cfg.transient ? int(std::llround((cfg.endTime - t_start) / cfg.deltaT)) : cfg.endIter - std::stoi(start);
-    Simple S(hm, cs, start, cfg);
-    if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }
-    if (cfg.transient) forceEvery = 1;
-#ifdef GF_AMGX
-    std::unique_ptr<AmgxPressure> amgx;
-    if (!amgxConfig.empty()) {
-        amgx = std::make_unique<AmgxPressure>(hm,S.ofs,amgxConfig,cfg.solP);
-        amgx->timeStats = timing;
-        S.pressureSolve = [&](const double*d,const double*u,const double*b,double*x,const SolverCtl&c,bool reuse) { return amgx->solve(d,u,b,x,c,reuse); };
-        std::printf("AMGX pressure backend: %s (whole-iteration CUDA capture disabled)\n",amgxConfig.c_str());
-        if (cfg.moving) S.onMeshChange = [&] { if (S.gpu) amgx->rebind(S.m); else amgx->rebind(hm); };
-    }
-#else
-    if (!amgxConfig.empty()) { std::fprintf(stderr,"build gfrun_amgx for AMGX support\n"); return 2; }
-#endif
-    S.ofs.coloured = coloured;
-    if (cfg.moving) {
-        S.moverMode = moverName == "online" ? Simple::MoverMode::Online : moverName == "background" ? Simple::MoverMode::Background : Simple::MoverMode::Precompute;
-        if (!S.gpuMotionPossible() && moverName != "precompute") { std::fprintf(stderr, "--mover %s needs GPU mesh motion (--p-backend amgx)\n", moverName.c_str()); return 2; }
-        if (S.gpuMotionPossible()) S.prepareGpuMotion();
-        else std::printf("mesh motion on the CPU: GPU motion needs --p-backend amgx (the native GAMG solvers agglomerate on the host)\n");
-    }
-    S.iter = cfg.transient ? 0 : std::stoi(start); S.timing = timing && !cfg.transient;
-    CK(cudaDeviceSynchronize());
-    const double tSetup = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
-    std::printf("gfrun: %d cells, %d faces | setup (read, geometry, wall distance, upload) %.2f s\n", hm.nCells, hm.nFaces, tSetup);
-    std::printf("solvers: p %s tol %g relTol %g | U %s tol %g relTol %g\n", amgxConfig.empty()?cfg.solP.name.c_str():"AMGX", cfg.solP.tol, cfg.solP.relTol, cfg.solU.name.c_str(), cfg.solU.tol, cfg.solU.relTol);
-    if (cfg.transient) std::printf("PIMPLE: %s, deltaT %g, %d outer x %d pressure correctors, %d non-orthogonal\n", cfg.backward ? "backward" : "Euler", cfg.deltaT, cfg.nOuter, cfg.nCorr, cfg.nNonOrth);
-    if (!amgxConfig.empty()) std::printf("pressure solver/smoother: AMGX configuration");
+}
+
+static void printSolvers(const CaseConfig& cfg, bool amgx)
+{
+    std::printf("solvers: p %s tol %g relTol %g | U %s tol %g relTol %g\n", amgx ? "AMGX" : cfg.solP.name.c_str(), cfg.solP.tol, cfg.solP.relTol, cfg.solU.name.c_str(), cfg.solU.tol, cfg.solU.relTol);
+    if (cfg.transient) std::printf("PIMPLE: %s, deltaT %g, %d outer x %d pressure correctors, %d non-orthogonal\n", cfg.bdf2opt ? "BDF2OPT" : cfg.backward ? "backward" : "Euler", cfg.deltaT, cfg.nOuter, cfg.nCorr, cfg.nNonOrth);
+    if (amgx) std::printf("pressure solver/smoother: AMGX configuration");
     else {
         if (cfg.transient) std::printf("pressure solvers p / pFinal / pcorr: %s+%s / %s+%s / %s+%s\n", cfg.solP.name.c_str(), cfg.solP.smoother.c_str(),
                                        cfg.solPFinal.name.c_str(), cfg.solPFinal.smoother.c_str(), cfg.solPcorr.name.c_str(), cfg.solPcorr.smoother.c_str());
@@ -210,88 +185,185 @@ int main(int argc, char** argv)
         if (cfg.solP.smoother == "Chebyshev") std::printf(" (degree %d, spectral ratio %g)", cfg.solP.chebyDegree, cfg.solP.chebyRatio);
     }
     std::printf("\n");
+}
 
-    if (outDir.empty()) outDir = cs + "/gf";  // use --out for concurrent runs (profiling) so logs are not clobbered
-    std::filesystem::create_directories(outDir);
-    std::ofstream lg(outDir + "/log.csv"), fo(outDir + "/forces.csv");
-    lg << "iter,time_s,Ux,Uy,Uz,p,k,omega,gammaInt,itU,itP,itK,itOmega,itGamma,pFinal,pUnconverged\n";
-    fo << (cfg.transient ? "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz,time,CoMax,uncovered\n" : "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz\n");
-    fo.precision(10);
-    double nextWrite = t_start + cfg.writeDeltaT;
-    std::ofstream probe;
-    if (probeCell >= 0) {
-        if (probeCell >= hm.nCells) { std::fprintf(stderr, "probe cell outside mesh\n"); return 2; }
-        probe.open(outDir + "/probe.csv"); probe.precision(17);
-        probe << "iter,Ux,Uy,Uz,p,k,omega,nut,gammaInt\n";
-        std::printf("probe cell %d at (%.17g %.17g %.17g)\n", probeCell, hm.C[probeCell], hm.C[hm.nCells+probeCell], hm.C[2*hm.nCells+probeCell]);
+// pressure and viscous force and moment on the force patches
+struct Loads {
+    double Fp[3] = {0, 0, 0}, Fv[3] = {0, 0, 0}, Mp[3] = {0, 0, 0}, Mv[3] = {0, 0, 0};
+    void compute(Simple& S) { S.forces(Fp, Fv, Mp, Mv); }
+    double F(int d) const { return Fp[d] + Fv[d]; }
+    double M(int d) const { return Mp[d] + Mv[d]; }
+};
+
+// log.csv and forces.csv
+struct RunLog {
+    std::ofstream lg, fo;
+    bool transient;
+    RunLog(const std::string& dir, bool transient_) : lg(dir + "/log.csv"), fo(dir + "/forces.csv"), transient(transient_)
+    {
+        lg << "iter,time_s,Ux,Uy,Uz,p,k,omega,gammaInt,itU,itP,itK,itOmega,itGamma,pFinal,pUnconverged\n";
+        fo << (transient ? "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz,time,CoMax,uncovered\n" : "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz\n");
+        fo.precision(10);
     }
+    void residuals(Simple& S, double elapsed, const SolverCtl& pCtl)
+    {
+        auto it = [&](const char* k) { int s = 0; for (auto& p : S.perf.all[k]) s += p.iters; return s; };
+        lg << S.iter << ',' << elapsed;
+        for (const char* k : {"Ux", "Uy", "Uz", "p", "k", "omega", "gammaInt"}) lg << ',' << S.perf.first[k].init;
+        int pUnconverged = 0;
+        for (auto& s : S.perf.all["p"]) pUnconverged += !converged(s.fin, s.init, pCtl.tol, pCtl.relTol);
+        lg << ',' << it("Ux") << ',' << it("p") << ',' << it("k") << ',' << it("omega") << ',' << it("gammaInt")
+           << ',' << S.perf.all["p"].back().fin << ',' << pUnconverged << '\n';
+    }
+    void forces(const Simple& S, const Loads& L, double uncovered)
+    {
+        fo << S.iter;
+        for (int d = 0; d < 3; ++d) fo << ',' << L.F(d);
+        fo << ',' << L.Fp[2] << ',' << L.Fv[2];
+        for (int d = 0; d < 3; ++d) fo << ',' << L.M(d);
+        if (transient) fo << ',' << S.time << ',' << S.courantMax << ',' << uncovered;
+        fo << std::endl;
+    }
+};
+
+// --probe-cell: the values of one cell, every iteration
+struct Probe {
+    std::ofstream out;
+    int cell = -1;
+    void open(const std::string& dir, int c, const Mesh& hm)
+    {
+        if (c >= hm.nCells) throw UsageError("probe cell outside mesh");
+        cell = c;
+        out.open(dir + "/probe.csv"); out.precision(17);
+        out << "iter,Ux,Uy,Uz,p,k,omega,nut,gammaInt\n";
+        std::printf("probe cell %d at (%.17g %.17g %.17g)\n", c, hm.C[c], hm.C[hm.nCells + c], hm.C[2 * hm.nCells + c]);
+    }
+    void write(Simple& S, int nCells)
+    {
+        if (!out.is_open()) return;
+        out << S.iter;
+        for (Field* field : {&S.U, &S.p, &S.k, &S.omega, &S.nut, &S.gam})
+            for (int c = 0; c < field->nComp; ++c) {
+                double value;
+                CK(cudaMemcpy(&value, field->in.p + c * nCells + cell, sizeof(double), cudaMemcpyDeviceToHost));
+                out << ',' << value;
+            }
+        out << '\n';
+    }
+};
+
+static bool residualsFinite(Simple& S)
+{
+    for (auto& [name, solves] : S.perf.all) for (auto& s : solves)
+        if (!std::isfinite(s.init) || !std::isfinite(s.fin)) {
+            std::fprintf(stderr, "non-finite %s residual at iteration %d\n", name.c_str(), S.iter); return false;
+        }
+    return true;
+}
+
+static int run(int argc, char** argv)
+{
+    RunOptions o = parseOptions(argc, argv);
+    resolvePressureBackend(o);
+    const std::string& cs = o.cs;
+    const auto T0 = std::chrono::steady_clock::now();
+    CaseConfig cfg = readCaseConfig(cs);
+    if (!o.forcePatches.empty()) cfg.forcePatches = o.forcePatches;
+    Mesh hm; hm.read(cs, cfg.zone);
+    if (cfg.moving && hm.periodic.on) throw UsageError("periodic half domain: moving meshes are not supported (MRF only)");
+    SlidingMesh sliding;
+    const double tStart = std::stod(o.start);
+    if (!cfg.moving && o.degPerStep != 0) throw UsageError("--deg-per-step needs a rotating case (constant/dynamicMeshDict)");
+    const long startPosition = cfg.moving ? setUpRotation(o, tStart, cfg, hm, sliding) : 0;
+    cfg.startTime = tStart;
+    applyPressureOptions(o, cfg);
+    const int iters = o.iters >= 0 ? o.iters : cfg.transient ? int(std::llround((cfg.endTime - tStart) / cfg.deltaT)) : cfg.endIter - std::stoi(o.start);
+    Simple S(hm, cs, o.start, cfg);
+    if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }
+    const int forceEvery = cfg.transient ? 1 : o.forceEvery;
+    const bool amgxBackend = !o.amgxConfig.empty();
+#ifdef GF_AMGX
+    std::unique_ptr<AmgxPressure> amgx;
+    if (amgxBackend) {
+        amgx = useAmgx(S, hm, o.amgxConfig, cfg.solP);
+        amgx->timeStats = o.timing;
+        amgx->strict = o.strictP;
+        std::printf("AMGX pressure backend: %s (whole-iteration CUDA capture disabled)\n", o.amgxConfig.c_str());
+        if (cfg.moving) S.onMeshChange = [&] { if (S.gpu) amgx->rebind(S.m); else amgx->rebind(hm); };
+    }
+#endif
+    S.ofs.coloured = o.coloured;
+    if (cfg.moving) {
+        S.moverMode = o.mover == "online" ? Simple::MoverMode::Online : o.mover == "background" ? Simple::MoverMode::Background : Simple::MoverMode::Precompute;
+        if (!S.gpuMotionPossible() && o.mover != "precompute") throw UsageError("--mover " + o.mover + " needs GPU mesh motion (--p-backend amgx)");
+        if (S.gpuMotionPossible()) S.prepareGpuMotion();
+        else std::printf("mesh motion on the CPU: GPU motion needs --p-backend amgx (the native GAMG solvers agglomerate on the host)\n");
+    }
+    S.iter = cfg.transient ? 0 : std::stoi(o.start); S.timing = o.timing && !cfg.transient;
+    CK(cudaDeviceSynchronize());
+    std::printf("gfrun: %d cells, %d faces | setup (read, geometry, wall distance, upload) %.2f s\n", hm.nCells, hm.nFaces, secondsSince(T0));
+    printSolvers(cfg, amgxBackend);
+
+    const std::string outDir = o.outDir.empty() ? cs + "/gf" : o.outDir;  // use --out for concurrent runs (profiling) so logs are not clobbered
+    std::filesystem::create_directories(outDir);
+    RunLog log(outDir, cfg.transient);
+    double nextWrite = tStart + cfg.writeDeltaT;
+    Probe probe;
+    if (o.probeCell >= 0) probe.open(outDir, o.probeCell, hm);
     std::unique_ptr<Acoustics> sound;
-    if (acoustic.frequency != 0 || !acoustic.observers.empty())
-        sound = std::make_unique<Acoustics>(S, acoustic, iters, outDir);
+    if (o.acoustic.frequency != 0 || !o.acoustic.observers.empty())
+        sound = std::make_unique<Acoustics>(S, o.acoustic, iters, outDir);
     std::string forceNames; for (const auto& n : S.forcePatchNames) forceNames += " " + n;
     std::printf("forces on patch(es):%s\n", forceNames.c_str());
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
     int done = 0; bool conv = false;
     for (int n = 0; n < iters; ++n) {
         S.iterate(); ++done;
         if (sound) sound->step();
-        if (probe.is_open()) {
-            probe << S.iter;
-            for (Field* field : {&S.U, &S.p, &S.k, &S.omega, &S.nut, &S.gam})
-                for (int c = 0; c < field->nComp; ++c) {
-                    double value;
-                    CK(cudaMemcpy(&value, field->in.p + c*hm.nCells + probeCell, sizeof(double), cudaMemcpyDeviceToHost));
-                    probe << ',' << value;
-                }
-            probe << '\n';
-        }
-        for (auto& [name, solves] : S.perf.all) for (auto& s : solves)
-            if (!std::isfinite(s.init) || !std::isfinite(s.fin)) {
-                std::fprintf(stderr, "non-finite %s residual at iteration %d\n", name.c_str(), S.iter); return 1;
-            }
-        double Fp[3] = {0, 0, 0}, Fv[3] = {0, 0, 0}, Mp[3] = {0, 0, 0}, Mv[3] = {0, 0, 0};
+        probe.write(S, hm.nCells);
+        if (!residualsFinite(S)) return 1;
+        Loads L;
         const bool doF = S.iter % forceEvery == 0 || n == 0 || n + 1 == iters;
-        if (doF) S.forces(Fp, Fv, Mp, Mv);
-        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        auto& P = S.perf.first; auto it = [&](const char* k) { int s = 0; for (auto& p : S.perf.all[k]) s += p.iters; return s; };
-        lg << S.iter << ',' << el;
-        for (const char* k : {"Ux", "Uy", "Uz", "p", "k", "omega", "gammaInt"}) lg << ',' << P[k].init;
-        int pUnconverged = 0;
-        for (auto& s : S.perf.all["p"])
-            pUnconverged += !(s.fin < cfg.solP.tol || (cfg.solP.relTol > 1e-20 && s.fin < cfg.solP.relTol * s.init));
-        lg << ',' << it("Ux") << ',' << it("p") << ',' << it("k") << ',' << it("omega") << ',' << it("gammaInt")
-           << ',' << S.perf.all["p"].back().fin << ',' << pUnconverged << '\n';
-        if (doF) { fo << S.iter; for (int d = 0; d < 3; ++d) fo << ',' << Fp[d] + Fv[d]; fo << ',' << Fp[2] << ',' << Fv[2];
-        for (int d = 0; d < 3; ++d) fo << ',' << Mp[d] + Mv[d];
-        if (cfg.transient) fo << ',' << S.time << ',' << S.courantMax << ',' << (cfg.moving ? sliding.stats.uncovered : 0.0);
-        fo << std::endl; }
-        if (cfg.transient && !quiet)
-            std::printf("t %.6g  %7.2fs  Co %.3g  Ux %.2e p %.2e (it %3d)  Fz %.5f Mz %.6f\n", S.time, el, S.courantMax, P["Ux"].init, P["p"].init, it("p"), Fp[2] + Fv[2], Mp[2] + Mv[2]);
+        if (doF) L.compute(S);
+        const double el = secondsSince(t0);
+        log.residuals(S, el, cfg.solP);
+        if (doF) log.forces(S, L, cfg.moving ? sliding.stats.uncovered : 0.0);
+        auto& P = S.perf.first;
+        auto pIters = [&] { int s = 0; for (auto& p : S.perf.all["p"]) s += p.iters; return s; };
+        if (cfg.transient && !o.quiet)
+            std::printf("t %.6g  %7.2fs  Co %.3g  Ux %.2e p %.2e (it %3d)  Fz %.5f Mz %.6f\n", S.time, el, S.courantMax, P["Ux"].init, P["p"].init, pIters(), L.F(2), L.M(2));
         if (cfg.transient && cfg.writeDeltaT > 0 && S.time > nextWrite - 0.5 * cfg.deltaT) {
             char name[64]; std::snprintf(name, sizeof name, "%.10g", S.time);
-            S.write((writeDir.empty() ? outDir : writeDir) + "/" + name); nextWrite += cfg.writeDeltaT;
+            S.write((o.writeDir.empty() ? outDir : o.writeDir) + "/" + name); nextWrite += cfg.writeDeltaT;
         }
-        if (!cfg.transient && !quiet && doF && (S.iter % 50 == 0 || n == 0))
-            std::printf("it %5d  %7.2fs  Ux %.2e p %.2e (it %3d) k %.2e w %.2e g %.2e  Fz %.5f Mz %.6f\n", S.iter, el, P["Ux"].init, P["p"].init, it("p"),
-                        P["k"].init, P["omega"].init, P["gammaInt"].init, Fp[2] + Fv[2], Mp[2] + Mv[2]);
-        if (!fixedIters && S.converged()) { conv = true; std::printf("residualControl satisfied at iteration %d\n", S.iter); break; }
+        if (!cfg.transient && !o.quiet && doF && (S.iter % 50 == 0 || n == 0))
+            std::printf("it %5d  %7.2fs  Ux %.2e p %.2e (it %3d) k %.2e w %.2e g %.2e  Fz %.5f Mz %.6f\n", S.iter, el, P["Ux"].init, P["p"].init, pIters(),
+                        P["k"].init, P["omega"].init, P["gammaInt"].init, L.F(2), L.M(2));
+        if (!o.fixedIters && S.converged()) { conv = true; std::printf("residualControl satisfied at iteration %d\n", S.iter); break; }
     }
     CK(cudaDeviceSynchronize());
-    const double tRun = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double tRun = secondsSince(t0);
     std::printf("done: %d iterations in %.2f s (%.2f ms/iter)%s\n", done, tRun, 1e3 * tRun / done, conv ? " [converged]" : "");
     if (cfg.moving) std::printf("mesh motion: %.2f ms/step; NCC %d coupled faces, uncovered %.3g%%\n", 1e3 * S.motionSeconds / done, sliding.stats.nCouples, 100 * sliding.stats.uncovered);
     S.moverReport();
     if (hm.periodic.on) {   // forces.csv holds the simulated half; rotor loads about the axis are twice it
-        double Fp[3], Fv[3], Mp[3], Mv[3]; S.forces(Fp, Fv, Mp, Mv);
+        Loads L; L.compute(S);
         int d = 0; while (hm.periodic.sign[d] < 0) ++d;
         std::printf("half domain: forces.csv holds one half. Full rotor along the %c axis: force %.8g N, moment %.8g N m\n",
-                    "xyz"[d], 2 * (Fp[d] + Fv[d]), 2 * (Mp[d] + Mv[d]));
+                    "xyz"[d], 2 * L.F(d), 2 * L.M(d));
     }
-    if (timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
-    if (!writeDir.empty()) { S.write(writeDir); std::printf("fields written to %s\n", writeDir.c_str()); }
+    if (o.timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
+    if (!o.writeDir.empty()) { S.write(o.writeDir); std::printf("fields written to %s\n", o.writeDir.c_str()); }
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }
 #ifdef GF_AMGX
-    if (amgx) std::printf("AMGX: %d setups %.6f s | %d solves %.6f s (including vector copies) | %d stale-hierarchy retries\n",amgx->setups,amgx->setupSeconds,amgx->solves,amgx->solveSeconds,amgx->retries);
+    if (amgx) std::printf("AMGX: %d setups %.6f s | %d solves %.6f s (including vector copies) | %d stale-hierarchy retries\n", amgx->setups, amgx->setupSeconds, amgx->solves, amgx->solveSeconds, amgx->retries);
 #endif
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2 || std::string(argv[1]) == "--help") { std::fputs(USAGE, stderr); return argc < 2 ? 2 : 0; }
+    try { return run(argc, argv); }
+    catch (const UsageError& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
 }

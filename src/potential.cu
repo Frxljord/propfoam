@@ -1,6 +1,8 @@
 // potential.cu: GPU twin of potentialFoam (v2512) + MRF. See potential.cuh.
 // The sequence follows potentialFoam.C / createFields.H, adjustPhi.C, MRFZone(Templates).C and fvcReconstruct.C.
 #include "potential.cuh"
+#include "case_dict.hpp"
+#include "field_layout.hpp"
 #include "fvops.cuh"
 
 #include <algorithm>
@@ -12,76 +14,22 @@
 namespace gf {
 
 // ===================================================================== dictionaries
-static std::string joined(const Entry* e)
-{
-    if (!e) return "";
-    std::string s;
-    for (auto& t : e->tokens) { if (!s.empty()) s += ' '; s += t.s; }
-    return s;
-}
-static bool isOn(const std::string& w) { return w == "yes" || w == "on" || w == "true" || w == "1"; }
-
 // schemes/<sub>/<key>, else schemes/<sub>/default
 static std::string scheme(const Dict& schemes, const char* sub, const std::string& key)
 {
     const Dict& d = schemes.sub(sub);
     const Entry* e = d.find(key);
     if (!e) e = d.find("default");
-    const std::string s = joined(e);
+    const std::string s = e ? e->text() : "";
     if (s.empty() || s == "none") throw std::runtime_error(std::string("no ") + sub + " entry for " + key);
     return s;
 }
 
-static GradSpec gradScheme(const std::string& w)
-{
-    GradSpec g; std::string t = w;
-    if (t.rfind("cellLimited ", 0) == 0) {
-        g.limited = true; t = t.substr(12);
-        if (t.size() < 2 || t.compare(t.size() - 2, 2, " 1") != 0) throw std::runtime_error("unsupported grad scheme '" + w + "' (cellLimited needs coefficient 1)");
-        t.resize(t.size() - 2);
-    }
-    if (t == "Gauss linear") g.base = 0; else if (t == "leastSquares") g.base = 1;
-    else throw std::runtime_error("unsupported grad scheme '" + w + "' (supported: Gauss linear, leastSquares, optionally cellLimited <scheme> 1)");
-    return g;
-}
-
-// "Gauss linear <snGrad>" -> limiter coefficient (< 0: unlimited corrected, 0: uncorrected)
+// "Gauss linear <snGrad>" -> snGrad limiter coefficient
 static double laplacianLimit(const std::string& w)
 {
     if (w.rfind("Gauss linear ", 0) != 0) throw std::runtime_error("unsupported laplacian scheme '" + w + "'");
-    const std::string s = w.substr(13);
-    if (s == "corrected") return -1.0;
-    if (s == "uncorrected") return 0.0;
-    std::string num;
-    if (s.rfind("limited corrected ", 0) == 0) num = s.substr(18);
-    else if (s.rfind("limited ", 0) == 0) num = s.substr(8);
-    else throw std::runtime_error("unsupported snGrad scheme '" + s + "' (supported: corrected, uncorrected, limited corrected X, limited X)");
-    size_t used = 0; const double x = std::stod(num, &used);
-    if (used != num.size() || !(x >= 0 && x <= 1)) throw std::runtime_error("limit coefficient must be in [0,1]: '" + w + "'");
-    return x;
-}
-
-static SolverCtl solverCtl(const Dict& d)
-{
-    auto sw = [&](const char* k, bool def) { return d.find(k) ? isOn(d.word(k)) : def; };
-    auto in = [&](const char* k, int def) { return int(d.scalarOr(k, def)); };
-    SolverCtl c;
-    c.name = d.word("solver");
-    c.tol = d.scalarOr("tolerance", 1e-6); c.relTol = d.scalarOr("relTol", 0);
-    c.maxIter = in("maxIter", 1000); c.minIter = in("minIter", 0); c.nSweeps = in("nSweeps", 1);
-    c.smoother = d.wordOr("smoother", c.smoother);
-    c.chebyDegree = in("chebyDegree", 3); c.chebyRatio = d.scalarOr("chebyRatio", 20);
-    if (d.find("preconditioner")) {
-        const Entry& pe = d.at("preconditioner");
-        c.preconditioner = pe.isDict() ? pe.dict->word("preconditioner") : d.word("preconditioner");
-    }
-    c.nCellsInCoarsestLevel = in("nCellsInCoarsestLevel", 10); c.mergeLevels = in("mergeLevels", 1);
-    c.nPreSweeps = in("nPreSweeps", 0); c.nPostSweeps = in("nPostSweeps", 2); c.nFinestSweeps = in("nFinestSweeps", 2);
-    c.postSweepsLevelMultiplier = in("postSweepsLevelMultiplier", 1); c.maxPostSweeps = in("maxPostSweeps", 4);
-    c.cacheAgglomeration = sw("cacheAgglomeration", true); c.interpolateCorrection = sw("interpolateCorrection", false);
-    c.scaleCorrection = sw("scaleCorrection", true); c.directSolveCoarsest = sw("directSolveCoarsest", false);
-    c.agglomerator = d.wordOr("agglomerator", "faceAreaPair");
-    return c;
+    return parseSnGradLimit(w.substr(13), "snGrad", true);
 }
 
 // MRFZoneList (constant/MRFProperties): every active zone, with its MRFZone::setMRFFaces classification
@@ -95,18 +43,15 @@ static std::vector<MrfZone> readMrf(const Mesh& m, const std::string& caseDir)
     for (auto& [name, e] : d.entries) {
         if (!e.isDict()) continue;
         const Dict& z = *e.dict;
-        if (z.find("active") && !isOn(z.word("active"))) continue;
+        if (!switchOr(z, "active", true)) continue;
         if (cellZones.empty()) cellZones = readCellZones(caseDir + "/constant/polyMesh/cellZones");
         MrfZone Z; Z.name = name;
         const auto it = cellZones.find(z.word("cellZone"));
         if (it == cellZones.end()) throw std::runtime_error("MRF " + name + ": cellZone " + z.word("cellZone") + " not found");
-        const auto ax = z.vec("axis"); const double ma = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
-        const std::string om = joined(&z.at("omega"));
         const auto& tok = z.at("omega").tokens;
         if (!(tok.size() == 1 && tok[0].kind == Token::NUMBER) && !(tok.size() == 2 && tok[0].s == "constant"))
-            throw std::runtime_error("MRF " + name + ": omega must be a constant, got '" + om + "'");
-        const double omega = tok.back().num;
-        for (int i = 0; i < 3; ++i) Z.Omega[i] = omega * (ax[i] / ma);
+            throw std::runtime_error("MRF " + name + ": omega must be a constant, got '" + z.at("omega").text() + "'");
+        Z.Omega = angularVelocity(z.vec("axis"), tok.back().num);
         Z.origin = z.vec("origin");
         // nonRotatingPatches: words or "regular expressions"
         std::vector<char> excluded(m.patches.size(), 0);
@@ -133,17 +78,18 @@ static std::vector<MrfZone> readMrf(const Mesh& m, const std::string& caseDir)
 void PotentialFlow::readDictionaries(const std::string& caseDir)
 {
     const Dict schemes = parseDictFile(caseDir + "/system/fvSchemes");
+    auto grad = [&](const std::string& key) { return parseGradScheme(scheme(schemes, "gradSchemes", key), "gradSchemes/" + key); };
     phiLimit = laplacianLimit(scheme(schemes, "laplacianSchemes", "laplacian(1,Phi)"));
-    gradPhi = gradScheme(scheme(schemes, "gradSchemes", "grad(Phi)"));
+    gradPhi = grad("grad(Phi)");
     if (opt.writep) {
         const std::string name = opt.pName;
         pLimit = laplacianLimit(scheme(schemes, "laplacianSchemes", "laplacian(" + name + ")"));
-        gradP = gradScheme(scheme(schemes, "gradSchemes", "grad(" + name + ")"));
+        gradP = grad("grad(" + name + ")");
         std::string s = scheme(schemes, "divSchemes", "div(phi,U)");
         boundedU = s.rfind("bounded ", 0) == 0;
         if (boundedU) s = s.substr(8);
-        if (s.rfind("Gauss linearUpwind ", 0) == 0) { conv = Conv::LinearUpwind; gradU = gradScheme(scheme(schemes, "gradSchemes", s.substr(19))); }
-        else if (s.rfind("Gauss LUST ", 0) == 0) { conv = Conv::LUST; gradU = gradScheme(scheme(schemes, "gradSchemes", s.substr(11))); }
+        if (s.rfind("Gauss linearUpwind ", 0) == 0) { conv = Conv::LinearUpwind; gradU = grad(s.substr(19)); }
+        else if (s.rfind("Gauss LUST ", 0) == 0) { conv = Conv::LUST; gradU = grad(s.substr(11)); }
         else if (s == "Gauss upwind") conv = Conv::Upwind;
         else if (s == "Gauss linear") conv = Conv::Linear;
         else throw std::runtime_error("unsupported div(phi,U) scheme for -writep: '" + s + "' (supported: Gauss linearUpwind <grad>, LUST <grad>, upwind, linear)");
@@ -157,14 +103,14 @@ void PotentialFlow::readDictionaries(const std::string& caseDir)
         return e && e->isDict() ? e->dict.get() : nullptr;
     };
     const Dict* dp = entry(opt.pName);
-    if (const Dict* d = entry("Phi")) solPhi = solverCtl(*d);
+    if (const Dict* d = entry("Phi")) solPhi = parseSolverCtl(*d);
     else if (dp) {
-        solPhi = solverCtl(*dp); solPhi.relTol = 0;
+        solPhi = parseSolverCtl(*dp); solPhi.relTol = 0;
         std::printf("note: no solvers/Phi entry in fvSolution (potentialFoam would stop); using the %s entry with relTol 0\n", opt.pName.c_str());
     } else throw std::runtime_error("no solvers/Phi entry in fvSolution");
     if (opt.writep) {
         if (!dp) throw std::runtime_error("no solvers/" + opt.pName + " entry in fvSolution");
-        solP = solverCtl(*dp);
+        solP = parseSolverCtl(*dp);
     }
     if (const Entry* e = sol.find("potentialFlow"); e && e->isDict()) nNonOrth = int(e->dict->scalarOr("nNonOrthogonalCorrectors", 0));
 }
@@ -207,8 +153,7 @@ static PatchFieldData builtPatch(const std::string& type)
 void PotentialFlow::readFields(const std::string& dir)
 {
     const int nC = m.nC, nB = m.nB;
-    std::vector<PatchInfo> pinfo;
-    for (auto& pp : hm.patches) pinfo.push_back(PatchInfo{pp.name, pp.kind == PatchKind::Wall ? "wall" : "patch", pp.size, pp.start});
+    const std::vector<PatchInfo> pinfo = fieldPatches(hm);
 
     // ---- U: internal field and every assignable patch value are zeroed (createFields.H); fixed and mixed
     // patches keep the value of the file
@@ -319,7 +264,6 @@ void PotentialFlow::readFields(const std::string& dir)
 PotentialFlow::PotentialFlow(const Mesh& mesh, const std::string& caseDir, const std::string& startTime, const PotentialOptions& o)
     : hm(mesh), ofs(mesh), opt(o)
 {
-    if (mesh.periodic.on) throw std::runtime_error("potential flow does not support half-domain periodicity yet");
     dmesh.upload(mesh); m = dmesh.view;
     const int nC = m.nC, nB = m.nB, nF = m.nF;
     readDictionaries(caseDir);
@@ -337,15 +281,8 @@ PotentialFlow::PotentialFlow(const Mesh& mesh, const std::string& caseDir, const
 // ===================================================================== operators
 void PotentialFlow::flux(const double* u, const double* ub, double* out)
 {
-    DM mm = m; const int nC = m.nC, nB = m.nB;
-    forEach(m.nF, [=] __device__(long f) {
-        double s = 0.0;
-        if (f < mm.nI) {
-            const int P = mm.own[f], N = mm.nei[f];
-            for (int d = 0; d < 3; ++d) { const double a = u[size_t(d) * nC + P], b = u[size_t(d) * nC + N]; s += mm.sf(d, f) * (mm.w[f] * (a - b) + b); }
-        } else { const long j = f - mm.nI; s = mm.sf(0, f) * ub[j] + mm.sf(1, f) * ub[nB + j] + mm.sf(2, f) * ub[2 * size_t(nB) + j]; }
-        out[f] = s;
-    });
+    DM mm = m;
+    forEach(m.nF, [=] __device__(long f) { out[f] = faceFlux(mm, f, u, ub); });
 }
 
 // MRF.makeRelative(phi) / MRF.makeAbsolute(phi), zone by zone
@@ -355,11 +292,11 @@ void PotentialFlow::mrfFlux(bool relative)
     for (auto& z : zones) {
         DArray<int8_t> type; type.upload(z.face);
         const int8_t* t = type.p;
-        const double O0 = z.Omega[0], O1 = z.Omega[1], O2 = z.Omega[2], x0 = z.origin[0], x1 = z.origin[1], x2 = z.origin[2];
+        const V3 omega = z.Omega, origin = z.origin;
         forEach(m.nF, [=] __device__(long f) {
             if (!t[f]) return;
-            const double r0 = mm.cfc(0, f) - x0, r1 = mm.cfc(1, f) - x1, r2 = mm.cfc(2, f) - x2;
-            const double rot = (O1 * r2 - O2 * r1) * mm.sf(0, f) + (O2 * r0 - O0 * r2) * mm.sf(1, f) + (O0 * r1 - O1 * r0) * mm.sf(2, f);
+            const V3 w = cross(omega, sub(mm.faceCentre(f), origin));
+            const double rot = w[0] * mm.sf(0, f) + w[1] * mm.sf(1, f) + w[2] * mm.sf(2, f);
             if (!relative) ph[f] += rot;
             else if (f >= mm.nI && t[f] == 1) ph[f] = 0.0;   // included patch faces
             else ph[f] -= rot;
@@ -395,15 +332,7 @@ void PotentialFlow::adjustPhi()
     phi.upload(ph);
 }
 
-void PotentialFlow::surfaceIntegrate(const double* ssf, double* out)
-{
-    DM mm = m;
-    forEach(m.nC, [=] __device__(long c) {
-        double s = 0.0;
-        for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) { const int f = mm.cf[k]; if (f >= mm.nI || mm.own[f] == c) s += ssf[f]; else s -= ssf[f]; }
-        out[c] = s / mm.V[c];
-    });
-}
+void PotentialFlow::surfaceIntegrate(const double* ssf, double* out) { gf::surfaceIntegrate(m, ssf, out); }
 
 void PotentialFlow::gradient(Field& F, int c, GradSpec gs, double* gi, double* gb, int col, int ldc)
 {
@@ -425,12 +354,8 @@ void PotentialFlow::poisson(Field& F, GradSpec gs, double limit, const double* s
     double* src = M.source; double* dg = M.diag;
     forEach(m.nC, [=] __device__(long c) { src[c] += mm.V[c] * su[c]; });
     if (needRef) forEach(1, [=] __device__(long) { src[refC] += dg[refC] * refV; dg[refC] += dg[refC]; });
-    double *d = dTmp, *b = bTmp; const double *ic = M.ic, *bc = M.bc;
-    forEach(m.nC, [=] __device__(long c) {
-        double dd = dg[c], bb = src[c];
-        for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) { const int f = mm.cf[k]; if (f < mm.nI) continue; dd += ic[f - mm.nI]; bb += bc[f - mm.nI]; }
-        d[c] = dd; b[c] = bb;
-    });
+    double *d = dTmp, *b = bTmp;
+    segregatedSystem(m, M, 0, d, b);
     // the matrix is the same for every corrector: factors / AMG hierarchy are reused
     const Perf P = pressureSolve ? pressureSolve(d, M.upper, b, F.in, ctl, corr > 0) : ofs.solve(d, M.upper, nullptr, b, F.in, ctl);
     ++nSolves;
@@ -476,11 +401,7 @@ void PotentialFlow::correctVelocityBCs()
         if (k == BC_INLETOUTLET || k == BC_PIOV) v.vf[j] = ph[mm.nI + j] < 0 ? 1.0 : 0.0;
         if (k == BC_ZEROGRAD || k == BC_CALC) { for (int c = 0; c < 3; ++c) v.b[c * v.nB + j] = v.I(c, P); }
         else if (k == BC_INLETOUTLET) { const double t = v.vf[j]; for (int c = 0; c < 3; ++c) v.b[c * v.nB + j] = (1 - t) * (v.I(c, P) + 0.0) + t * v.ref[c * v.nB + j]; }
-        else if (k == BC_PIOV) {
-            double T[3][3], dq[3]; piovT(mm, mm.nI + int(j), v.vf[j], T, dq);
-            const double u0 = v.I(0, P), u1 = v.I(1, P), u2 = v.I(2, P);
-            for (int c = 0; c < 3; ++c) v.b[c * v.nB + j] = 0.0 + (T[c][0] * u0 + T[c][1] * u1 + T[c][2] * u2);
-        }
+        else if (k == BC_PIOV) piovEvaluate(mm, v, j);
     });
 }
 
@@ -500,7 +421,7 @@ void PotentialFlow::totalPressureUpdate()
 // -writep: laplacian(p) + div(F & div(phi,U)) = 0 with the flow-direction filter F = sqr(U)/(|U|^2 + SMALL*avg)
 void PotentialFlow::eulerPressure()
 {
-    DM mm = m; const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
+    DM mm = m; const int nC = m.nC, nB = m.nB, nF = m.nF;
     const double* u = U.in; const double* ub = U.b; const double* ph = phi;
 
     // fvc::div(phi,U)
@@ -514,16 +435,21 @@ void PotentialFlow::eulerPressure()
             double uf;
             if (f < mm.nI) {
                 const int P = mm.own[f], N = mm.nei[f];
-                if (cv == Conv::Linear) uf = mm.w[f] * (u[size_t(c) * nC + P] - u[size_t(c) * nC + N]) + u[size_t(c) * nC + N];
+                // a vector component of the neighbour is turned into the owner's frame across a periodic face
+                const double sN = mm.sg(c, f);
+                const double uP = u[size_t(c) * nC + P], uN = sN * u[size_t(c) * nC + N];
+                if (cv == Conv::Linear) uf = faceLerp(mm, f, uP, uN);
                 else {
                     const int cu = ph[f] > 0 ? P : N;   // upwind: pos0 / linearUpwind::correction: > 0
-                    const int up = ph[f] >= 0 ? P : N;
-                    uf = u[size_t(c) * nC + up];
-                    if (cv == Conv::LinearUpwind || cv == Conv::LUST)
-                        uf += (mm.cfc(0, f) - mm.cc(0, cu)) * g[size_t(c) * nC + cu] + (mm.cfc(1, f) - mm.cc(1, cu)) * g[size_t(3 + c) * nC + cu]
-                            + (mm.cfc(2, f) - mm.cc(2, cu)) * g[size_t(6 + c) * nC + cu];
+                    uf = ph[f] >= 0 ? uP : uN;
+                    if (cv == Conv::LinearUpwind || cv == Conv::LUST) {
+                        const bool nb = cu == N;
+                        uf += (nb ? sN : 1.0) * ((mm.cfN(0, f) * (nb ? 1 : 0) + mm.cfc(0, f) * (nb ? 0 : 1) - mm.cc(0, cu)) * g[size_t(c) * nC + cu]
+                            + (mm.cfN(1, f) * (nb ? 1 : 0) + mm.cfc(1, f) * (nb ? 0 : 1) - mm.cc(1, cu)) * g[size_t(3 + c) * nC + cu]
+                            + (mm.cfN(2, f) * (nb ? 1 : 0) + mm.cfc(2, f) * (nb ? 0 : 1) - mm.cc(2, cu)) * g[size_t(6 + c) * nC + cu]);
+                    }
                     if (cv == Conv::LUST)   // 0.75 linear + 0.25 linearUpwind
-                        uf = 0.75 * (mm.w[f] * (u[size_t(c) * nC + P] - u[size_t(c) * nC + N]) + u[size_t(c) * nC + N]) + 0.25 * uf;
+                        uf = 0.75 * faceLerp(mm, f, uP, uN) + 0.25 * uf;
                 }
             } else uf = ub[size_t(c) * nB + f - mm.nI];
             fc[f] = ph[f] * uf;
@@ -565,13 +491,12 @@ void PotentialFlow::eulerPressure()
         totalPressureUpdate();
         poisson(p, gradP, pLimit, su, pNeedRef, pRefCell, pRefValue, solP, opt.pName.c_str(), nc);
     }
-    (void)nI;
 }
 
 // ===================================================================== solution
 void PotentialFlow::solve()
 {
-    DM mm = m; const int nC = m.nC, nI = m.nI, nB = m.nB;
+    DM mm = m; const int nC = m.nC, nI = m.nI;
     // phi = fvc::flux(U) with the internal field zero
     U.in.zero();
     flux(U.in, U.b, phi);
@@ -583,16 +508,7 @@ void PotentialFlow::solve()
     surfaceIntegrate(phi, divPhi);
     for (int nc = 0; nc <= nNonOrth; ++nc)
         poisson(Phi, gradPhi, phiLimit, divPhi, phiNeedRef, phiRefCell, phiRefValue, solPhi, "Phi", nc);
-    // phi -= PhiEqn.flux()
-    {
-        const double *up = M.upper, *x = Phi.in, *ic = M.ic, *bc = M.bc, *ffc = M.ffc; double* ph = phi;
-        forEach(m.nF, [=] __device__(long f) {
-            double fl;
-            if (f < mm.nI) fl = up[f] * x[mm.nei[f]] - up[f] * x[mm.own[f]] + ffc[f];
-            else { const long j = f - mm.nI; fl = ic[j] * x[mm.own[f]] - bc[j]; }
-            ph[f] -= fl;
-        });
-    }
+    subtractMatrixFlux(m, M, Phi.in, phi, phi);   // phi -= PhiEqn.flux()
     mrfFlux(false);
 
     DArray<double> tmp, sum; tmp.alloc(nC); sum.alloc(2);
@@ -613,20 +529,19 @@ void PotentialFlow::solve()
     std::printf("Interpolated velocity error = %g\n", velocityError);
 
     if (opt.writep) { std::printf("\nCalculating approximate pressure field\n"); eulerPressure(); }
-    (void)nB;
 }
 
 // ===================================================================== output
 void PotentialFlow::write(const std::string& dir)
 {
     std::filesystem::create_directories(dir);
-    std::vector<PatchInfo> pinfo;
-    for (auto& pp : hm.patches) pinfo.push_back(PatchInfo{pp.name, pp.kind == PatchKind::Wall ? "wall" : "patch", pp.size, pp.start});
+    const std::vector<PatchInfo> pinfo = fieldPatches(hm);
     auto out = [&](Field& F, const std::string& name, const char* key, const char* cls, const char* dims) {
         const auto in = F.in.download(), b = F.b.download(); const int nc = F.nComp, nC = m.nC, nB = m.nB;
-        std::vector<double> iv(in.size()); for (int i = 0; i < nC; ++i) for (int c = 0; c < nc; ++c) iv[size_t(i) * nc + c] = in[size_t(c) * nC + i];
+        const std::vector<double> iv = toTuples(in, nC, 0, nC, nc);
         std::vector<std::vector<double>> pv;
-        for (auto& pp : hm.patches) { std::vector<double> v(size_t(pp.size) * nc); for (int i = 0; i < pp.size; ++i) for (int c = 0; c < nc; ++c) v[size_t(i) * nc + c] = b[size_t(c) * nB + pp.bstart + i]; pv.push_back(std::move(v)); }
+        for (auto& pp : hm.patches) pv.push_back(toTuples(b, nB, pp.bstart, pp.size, nc));
+        periodicPatchValues(hm, iv, nc, pv);
         writeVolField(dir + "/" + name, name, cls, dims, nc, iv, pinfo, pv, &bcDicts.at(key));
     };
     out(U, "U", "U", "volVectorField", "[0 1 -1 0 0 0 0]");
@@ -634,9 +549,16 @@ void PotentialFlow::write(const std::string& dir)
     if (opt.writePhi) out(Phi, "Phi", "Phi", "volScalarField", "[0 2 -1 0 0 0 0]");
     if (opt.writephi) {
         const auto ph = phi.download();
-        std::vector<double> in(ph.begin(), ph.begin() + m.nI);
+        const Periodic& per = hm.periodic;
+        std::vector<double> in;
+        for (int f = 0; f < m.nI; ++f) if (!per.on || !per.face[f]) in.push_back(ph[f]);
         std::vector<std::vector<double>> pv;
         for (auto& pp : hm.patches) pv.emplace_back(ph.begin() + pp.start, ph.begin() + pp.start + pp.size);
+        if (per.on) {   // each patch's flux out of its own cells
+            std::vector<double> va(per.a.size, 0.0), vb(per.b.size, 0.0);
+            for (const auto& q : per.pieces) { const double out_a = q.aOwner ? ph[q.face] : -ph[q.face]; va[q.ia] += out_a; vb[q.ib] -= out_a; }
+            pv.push_back(std::move(va)); pv.push_back(std::move(vb));
+        }
         writeVolField(dir + "/phi", "phi", "surfaceScalarField", "[0 3 -1 0 0 0 0]", 1, in, pinfo, pv);
     }
 }

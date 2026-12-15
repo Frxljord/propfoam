@@ -5,7 +5,6 @@
 #include <cstdio>
 using namespace gf;
 
-SumBuf& gf::SB() { static SumBuf b; return b; }
 
 int main(int argc, char** argv)
 {

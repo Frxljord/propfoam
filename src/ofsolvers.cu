@@ -1,6 +1,7 @@
 // ofsolvers.cu: see ofsolvers.cuh
 #include "ofsolvers.cuh"
 #include "mesh.hpp"
+#include "vec.hpp"
 #include <math_constants.h>
 
 #include <cooperative_groups.h>
@@ -12,8 +13,6 @@ namespace gf {
 // Richardson weights of one smoothing call (kernel parameter, so no device memory and no host copy in graphs)
 struct ChebyWeights { static constexpr int MAX = 32; double w[MAX]; int n; };
 
-static constexpr double SMALL_ = 1e-20;    // solverPerformance::small_
-static constexpr double VSMALL_ = 1e-300;  // VSMALL
 static constexpr double GREAT_ = 1e15;     // GREAT
 
 // ===================================================================== GAMG hierarchy (host build)
@@ -160,13 +159,12 @@ static std::unique_ptr<GamgHierarchy> buildHierarchy(const Mesh& m, const Solver
 OFSolvers::OFSolvers(const Mesh& m) : mesh(m)
 {
     a0.build(m.nCells, std::vector<int>(m.owner.begin(), m.owner.begin() + m.nInternalFaces), m.neighbour);
-    for (auto* a : {&Apsi, &r, &bPrime, &rA, &rD, &wA, &pA}) a->alloc(m.nCells);
-    scal.alloc(8);
-    chebyBound.alloc(1);
+    allocateWork();
 }
-OFSolvers::OFSolvers(const Mesh& m, LduAddr&& addressing) : mesh(m), a0(std::move(addressing))
+OFSolvers::OFSolvers(const Mesh& m, LduAddr&& addressing) : mesh(m), a0(std::move(addressing)) { allocateWork(); }
+void OFSolvers::allocateWork()
 {
-    for (auto* a : {&Apsi, &r, &bPrime, &rA, &rD, &wA, &pA}) a->alloc(m.nCells);
+    for (auto* a : {&Apsi, &r, &bPrime, &rA, &rD, &wA, &pA}) a->alloc(mesh.nCells);
     scal.alloc(8);
     chebyBound.alloc(1);
 }
@@ -179,11 +177,22 @@ void OFSolvers::rebind(LduAddr& addressing)
     preparedDirections = 0; gamgCachedBuilt = false;
 }
 
+// block-wide maximum of one value per thread, valid in thread 0
+__device__ inline double blockMax(double mx)
+{
+    __shared__ double sh[TPB];
+    sh[threadIdx.x] = mx;
+    __syncthreads();
+    for (int s = TPB / 2; s; s >>= 1) {
+        if (threadIdx.x < s) sh[threadIdx.x] = fmax(sh[threadIdx.x], sh[threadIdx.x + s]);
+        __syncthreads();
+    }
+    return sh[0];
+}
 // Gershgorin bound for the Jacobi-preconditioned operator. The absolute
 // diagonal handles both positive and negative definite Laplacian conventions.
 __global__ void kChebyBounds(LduView A, double* invD, double* partial)
 {
-    __shared__ double sh[TPB];
     double mx = 1.0;
     for (long c = long(blockIdx.x) * TPB + threadIdx.x; c < A.n; c += long(gridDim.x) * TPB) {
         const double d = A.d[c];
@@ -194,26 +203,15 @@ __global__ void kChebyBounds(LduView A, double* invD, double* partial)
         const double v = s / fabs(d);
         mx = fmax(mx, isfinite(v) && d != 0 ? v : CUDART_INF);
     }
-    sh[threadIdx.x] = mx;
-    __syncthreads();
-    for (int s = TPB / 2; s; s >>= 1) {
-        if (threadIdx.x < s) sh[threadIdx.x] = fmax(sh[threadIdx.x], sh[threadIdx.x + s]);
-        __syncthreads();
-    }
-    if (!threadIdx.x) partial[blockIdx.x] = sh[0];
+    const double m = blockMax(mx);
+    if (!threadIdx.x) partial[blockIdx.x] = m;
 }
 __global__ void kChebyBoundMax(int n, const double* partial, double* bound)
 {
-    __shared__ double sh[TPB];
     double mx = 1.0;
     for (int i = threadIdx.x; i < n; i += TPB) mx = fmax(mx, partial[i]);
-    sh[threadIdx.x] = mx;
-    __syncthreads();
-    for (int s = TPB / 2; s; s >>= 1) {
-        if (threadIdx.x < s) sh[threadIdx.x] = fmax(sh[threadIdx.x], sh[threadIdx.x + s]);
-        __syncthreads();
-    }
-    if (!threadIdx.x) bound[0] = 1.05 * sh[0];
+    const double m = blockMax(mx);
+    if (!threadIdx.x) bound[0] = 1.05 * m;
 }
 void prepareChebyshev(const LduView& A, double* invD, double* bound, int* loNb, double* loCoef)
 {
@@ -223,10 +221,23 @@ void prepareChebyshev(const LduView& A, double* invD, double* bound, int* loNb, 
     kChebyBoundMax<<<1, TPB, 0, curStream()>>>(nb, partial, bound);
     CK(cudaGetLastError());
     // lower-face cache of the current coefficients (rebuilt whenever the matrix changes, like invD / bound)
-    forEach(A.nF, [=] __device__(long k) { const int f = A.loFace[k]; loNb[k] = A.l[f]; loCoef[k] = A.lo[f]; });
+    if (loNb) forEach(A.nF, [=] __device__(long k) { const int f = A.loFace[k]; loNb[k] = A.l[f]; loCoef[k] = A.lo[f]; });
 }
 // Coarse GAMG levels have few rows with many faces each: one thread per row leaves the GPU latency bound. Use T
 // lanes per row (T | 32) with a shuffle reduction. T == 1 keeps the exact serial row order.
+// Off-diagonal row sum of cell c; every lane of the warp must call it (inactive rows included).
+template <int T>
+__device__ inline double laneOffDiagSum(const LduView& A, const double* xs, long c, int lane, bool active)
+{
+    double s = 0.0;
+    if (active) {
+        for (int k = A.loStart[c] + lane; k < A.loStart[c + 1]; k += T) { const int f = A.loFace[k]; s += A.lo[f] * xs[A.l[f]]; }
+        for (int f = A.ownStart[c] + lane; f < A.ownStart[c + 1]; f += T) s += A.up[f] * xs[A.u[f]];
+    }
+#pragma unroll
+    for (int o = T / 2; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o, T);
+    return s;
+}
 template <int T>
 __global__ void kChebyStepVec(LduView A, const double* invD, const double* bound, double weight,
                               const double* xs, double* xd, const double* b)
@@ -235,13 +246,7 @@ __global__ void kChebyStepVec(LduView A, const double* invD, const double* bound
     const long c = gid / T;
     const int lane = int(gid % T);
     const bool active = c < A.n;
-    double s = 0.0;
-    if (active) {
-        for (int k = A.loStart[c] + lane; k < A.loStart[c + 1]; k += T) { const int f = A.loFace[k]; s += A.lo[f] * xs[A.l[f]]; }
-        for (int f = A.ownStart[c] + lane; f < A.ownStart[c + 1]; f += T) s += A.up[f] * xs[A.u[f]];
-    }
-#pragma unroll
-    for (int o = T / 2; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o, T);
+    const double s = laneOffDiagSum<T>(A, xs, c, lane, active);
     if (active && lane == 0) {
         const double t = invD[c] * ((b[c] - A.d[c] * xs[c]) - s);
         xd[c] = xs[c] + (weight / bound[0]) * t;
@@ -256,6 +261,19 @@ static int chebyLanes(int n)
     static const long target = std::getenv("GF_CHEBY_TARGET") ? std::atol(std::getenv("GF_CHEBY_TARGET")) : 8192;
     while (t < 32 && long(n) * t < target) t <<= 1;
     return t;
+}
+// f(std::integral_constant<int, T>) for the lane count T of a level of n rows
+template <class F>
+static void withChebyLanes(int n, F f)
+{
+    switch (chebyLanes(n)) {
+    case 1:  f(std::integral_constant<int, 1>{}); break;
+    case 2:  f(std::integral_constant<int, 2>{}); break;
+    case 4:  f(std::integral_constant<int, 4>{}); break;
+    case 8:  f(std::integral_constant<int, 8>{}); break;
+    case 16: f(std::integral_constant<int, 16>{}); break;
+    default: f(std::integral_constant<int, 32>{}); break;
+    }
 }
 static void chebyStep(const LduView& A, const double* invD, const double* bound, double weight, const double* xs, double* xd, const double* b)
 {
@@ -274,15 +292,13 @@ static void chebyStep(const LduView& A, const double* invD, const double* bound,
         }
         return;
     }
-    const long threads = long(A.n) * T;
-    const unsigned blocks = unsigned((threads + TPB - 1) / TPB);
-    switch (T) {
-    case 2:  kChebyStepVec<2><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b); break;
-    case 4:  kChebyStepVec<4><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b); break;
-    case 8:  kChebyStepVec<8><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b); break;
-    case 16: kChebyStepVec<16><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b); break;
-    default: kChebyStepVec<32><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b); break;
-    }
+    withChebyLanes(A.n, [&](auto lanes) {
+        constexpr int L = decltype(lanes)::value;
+        if constexpr (L > 1) {
+            const unsigned blocks = unsigned((long(A.n) * L + TPB - 1) / TPB);
+            kChebyStepVec<L><<<blocks, TPB, 0, curStream()>>>(A, invD, bound, weight, xs, xd, b);
+        }
+    });
     CK(cudaGetLastError());
 }
 // All Richardson steps of one smoothing call in one cooperative kernel: a grid-wide barrier separates the steps.
@@ -309,13 +325,7 @@ __global__ void kChebyFused(LduView A, const double* invD, const double* bound, 
             if (T == 1) {
                 if (active) { const double t = invD[c] * lduResidualRowCached(A, src, b, int(c)); dst[c] = src[c] + wgt * t; }
             } else {
-                double sum = 0.0;
-                if (active) {
-                    for (int k = A.loStart[c] + lane; k < A.loStart[c + 1]; k += T) { const int f = A.loFace[k]; sum += A.lo[f] * src[A.l[f]]; }
-                    for (int f = A.ownStart[c] + lane; f < A.ownStart[c + 1]; f += T) sum += A.up[f] * src[A.u[f]];
-                }
-#pragma unroll
-                for (int o = T / 2; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o, T);
+                const double sum = laneOffDiagSum<T>(A, src, c, lane, active);
                 if (active && lane == 0) {
                     const double t = invD[c] * ((b[c] - A.d[c] * src[c]) - sum);
                     dst[c] = src[c] + wgt * t;
@@ -346,14 +356,7 @@ static void launchChebyFused(const LduView& A, const double* invD, const double*
 static void chebyFusedSweeps(const LduView& A, const double* invD, const double* bound, const ChebyWeights& W,
                              double* x, double* work, const double* b)
 {
-    switch (chebyLanes(A.n)) {
-    case 1:  launchChebyFused<1>(A, invD, bound, W, x, work, b); break;
-    case 2:  launchChebyFused<2>(A, invD, bound, W, x, work, b); break;
-    case 4:  launchChebyFused<4>(A, invD, bound, W, x, work, b); break;
-    case 8:  launchChebyFused<8>(A, invD, bound, W, x, work, b); break;
-    case 16: launchChebyFused<16>(A, invD, bound, W, x, work, b); break;
-    default: launchChebyFused<32>(A, invD, bound, W, x, work, b); break;
-    }
+    withChebyLanes(A.n, [&](auto lanes) { launchChebyFused<decltype(lanes)::value>(A, invD, bound, W, x, work, b); });
 }
 
 void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
@@ -370,7 +373,7 @@ void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
     const int steps = nSweeps * degree;
     // weights are the same host values as before, in the same order
     // step s = sweep * degree + i visits root k = degree - 1 - i (large roots first)
-    auto weightAt = [&](int s) { const int k = degree - 1 - s % degree; return 1.0 / (theta - delta * std::cos(3.14159265358979323846 * (k + 0.5) / degree)); };
+    auto weightAt = [&](int s) { const int k = degree - 1 - s % degree; return 1.0 / (theta - delta * std::cos(PI * (k + 0.5) / degree)); };
     if ((A.loCoef || chebyLanes(A.n) > 1) && steps <= ChebyWeights::MAX && A.n > 0) {
         ChebyWeights W{}; W.n = steps;
         for (int s = 0; s < steps; ++s) W.w[s] = weightAt(s);
@@ -391,11 +394,16 @@ GamgHierarchy& OFSolvers::hierarchy(bool fwd, const SolverCtl& ctl)
     if (!h) h = buildHierarchy(mesh, ctl, fwd);
     return *h;
 }
-void OFSolvers::skipGamgSolve(const SolverCtl& ctl)
+// agglomeration (cacheAgglomeration no: rebuilt by every solver construction; forward_ carries over)
+bool OFSolvers::agglomerate(const SolverCtl& ctl)
 {
-    if (ctl.cacheAgglomeration) { if (!gamgCachedBuilt) { gamgCachedDir = gamgForward; gamgCachedBuilt = true; gamgForward ^= (hierarchy(gamgCachedDir, ctl).nCalls & 1); } }
-    else { const bool d = gamgForward; gamgForward ^= (hierarchy(d, ctl).nCalls & 1); }
+    if (ctl.cacheAgglomeration && gamgCachedBuilt) return gamgCachedDir;
+    const bool dir = gamgForward;
+    gamgForward ^= (hierarchy(dir, ctl).nCalls & 1);
+    if (ctl.cacheAgglomeration) { gamgCachedDir = dir; gamgCachedBuilt = true; }
+    return dir;
 }
+void OFSolvers::skipGamgSolve(const SolverCtl& ctl) { agglomerate(ctl); }
 
 std::vector<int> OFSolvers::gamgLevelSizes(bool fwd)
 {
@@ -407,23 +415,19 @@ std::vector<int> OFSolvers::gamgLevelSizes(bool fwd)
 // ===================================================================== device-side loop control
 struct LoopCtl { double tol, relTol; int maxIter, minIter, inc; };
 static LoopCtl loopCtl(const SolverCtl& c, int inc) { return LoopCtl{c.tol, c.relTol, c.maxIter, c.minIter, inc}; }
-__device__ inline bool convergedD(double fin, double init, const LoopCtl& c)
-{
-    return fin < c.tol || (c.relTol > SMALL_ && fin < c.relTol * init);
-}
 // after normFactor (sc[1] = normFactor sum, sc[2] = sum|r|): if (minIter > 0 || !converged) enter the loop
 __global__ void kLoopStart(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
 {
-    s->nf = sc[1] + SMALL_; s->init = sc[2] / s->nf; s->fin = s->init;
+    s->nf = sc[1] + SOLVER_SMALL; s->init = sc[2] / s->nf; s->fin = s->init;
     s->iters = 0; s->singular = 0; s->wArA = 1e20; s->wArAold = 0; s->alpha = 0;
-    cudaGraphSetConditional(h, (c.minIter > 0 || !convergedD(s->fin, s->init, c)) ? 1u : 0u);
+    cudaGraphSetConditional(h, (c.minIter > 0 || !converged(s->fin, s->init, c.tol, c.relTol)) ? 1u : 0u);
 }
 // end of an iteration (sc[0] = sum|r|): while ((iters += inc) < maxIter && !converged) || iters < minIter
 __global__ void kLoopStep(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
 {
     if (s->singular) { cudaGraphSetConditional(h, 0u); return; }   // PCG checkSingularity: break
     s->fin = sc[0] / s->nf; s->iters += c.inc;
-    cudaGraphSetConditional(h, ((s->iters < c.maxIter && !convergedD(s->fin, s->init, c)) || s->iters < c.minIter) ? 1u : 0u);
+    cudaGraphSetConditional(h, ((s->iters < c.maxIter && !converged(s->fin, s->init, c.tol, c.relTol)) || s->iters < c.minIter) ? 1u : 0u);
 }
 
 // lduMatrix::solver::normFactor with Apsi = A psi, r = b - Apsi -> sc[1] = sum(|Apsi - t| + |b - t|), sc[2] = sum|r|
@@ -442,6 +446,8 @@ void OFSolvers::normFactor(const LduView& A, const double* b, const double* psi,
     }, sc + 1);
 }
 
+static bool usesDic(const std::string& smoother) { return smoother == "DIC" || smoother == "DICGaussSeidel"; }
+
 void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool reuseMatrix)
 {
     if (ctl.smoother == "Chebyshev" && (ctl.name != "GAMG" || ctl.chebyDegree < 1 || ctl.chebyDegree > 16 ||
@@ -457,15 +463,13 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
             hierarchy(true, ctl); hierarchy(false, ctl);
             if (ctl.smoother == "Chebyshev") { chebyFineNb.alloc(std::max<size_t>(a0.nF, 1)); chebyFineCoef.alloc(std::max<size_t>(a0.nF, 1)); }
         }
-        // agglomeration (cacheAgglomeration no: rebuilt by every solver construction; forward_ carries over)
-        if (ctl.cacheAgglomeration) { if (!gamgCachedBuilt) { gamgCachedDir = gamgForward; gamgCachedBuilt = true; gamgForward ^= (hierarchy(gamgCachedDir, ctl).nCalls & 1); } dir = gamgCachedDir; }
-        else { dir = gamgForward; gamgForward ^= (hierarchy(dir, ctl).nCalls & 1); }
+        dir = agglomerate(ctl);
     } else if (ctl.name == "PCG") {
         if (lo) throw std::runtime_error("PCG needs a symmetric matrix");
         if (ctl.preconditioner != "DIC") throw std::runtime_error("PCG: only preconditioner DIC is supported");
     } else if (ctl.name == "smoothSolver") {
         if (ctl.nSweeps < 1) throw std::runtime_error("smoothSolver: nSweeps < 1 not supported");
-        if ((ctl.smoother == "DIC" || ctl.smoother == "DICGaussSeidel") && lo) throw std::runtime_error("DIC smoothers need a symmetric matrix");
+        if (usesDic(ctl.smoother) && lo) throw std::runtime_error("DIC smoothers need a symmetric matrix");
     } else throw std::runtime_error("OFSolvers: unsupported solver " + ctl.name);
     if (!reuseMatrix) preparedDirections = 0;
     const bool reuseCoarse = reuseMatrix && (preparedDirections & (1u << dir));
@@ -496,17 +500,23 @@ void OFSolvers::smooth(const LduAddr& a, const LduView& A, const std::string& sm
     }
     else if (sm == "symGaussSeidel") symGaussSeidel(a, A, psi, b, bP, nSweeps);
     else if (sm == "GaussSeidel") gaussSeidel(a, A, psi, b, bP, nSweeps);
-    else if (sm == "DIC" || sm == "DICGaussSeidel") {
+    else if (usesDic(sm)) {
         if (!rDready) dicReciprocalD(a, A, rDp);
         dicSmooth(a, A, rDp, psi, b, rAp, nSweeps);
         if (sm == "DICGaussSeidel") gaussSeidel(a, A, psi, b, bP, nSweeps);
     } else throw std::runtime_error("unsupported smoother " + sm);
 }
 
+// res = b - A psi, sc[0] = sum|res|
+static void residualSum(const LduView& A, const double* psi, const double* b, double* res, double* sc)
+{
+    devSum<1>(A.n, [=] __device__(long i, double* a) { const double ri = lduResidualRow(A, psi, b, int(i)); res[i] = ri; a[0] += fabs(ri); }, sc);
+}
+
 // smoothSolver::solve
 void OFSolvers::smoothSolver(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st)
 {
-    const bool dic = ctl.smoother == "DIC" || ctl.smoother == "DICGaussSeidel";
+    const bool dic = usesDic(ctl.smoother);
     const LoopCtl lc = loopCtl(ctl, ctl.nSweeps);
     double* res = r; double* sc = scal;
     deviceWhile([&](CondHandle h) {
@@ -515,7 +525,7 @@ void OFSolvers::smoothSolver(const LduView& A, const double* b, double* psi, con
         kLoopStart<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     }, [&](CondHandle h) {
         smooth(a0, A, ctl.smoother, rD, psi, b, bPrime, rA, ctl.nSweeps, true);
-        devSum<1>(A.n, [=] __device__(long i, double* a) { const double ri = lduResidualRow(A, psi, b, int(i)); res[i] = ri; a[0] += fabs(ri); }, sc);
+        residualSum(A, psi, b, res, sc);
         kLoopStep<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     });
 }
@@ -543,7 +553,7 @@ void OFSolvers::pcg(const LduView& A, const double* b, double* psi, const Solver
         forEach(A.n, [=] __device__(long i) { p[i] = st->iters == 0 ? w[i] : w[i] + (st->wArA / st->wArAold) * p[i]; });
         lduAmul(A, p, w);
         devSum<1>(A.n, [=] __device__(long i, double* a) { a[0] += w[i] * p[i]; }, sc);
-        kPcgAlpha<<<1, 1, 0, curStream()>>>(sc, st, VSMALL_);
+        kPcgAlpha<<<1, 1, 0, curStream()>>>(sc, st, VSMALL);
         devSum<1>(A.n, [=] __device__(long i, double* a) {
             if (st->singular) return;
             const double alpha = st->alpha;
@@ -577,10 +587,10 @@ __global__ void kCoarsestPCG(CoarsestArgs c)
     for (int f = 0; f < nF; ++f) { tmp[c.u[f]] += c.up[f]; tmp[c.l[f]] += c.up[f]; }
     for (int i = 0; i < n; ++i) tmp[i] *= xRef;
     double nf = 0; for (int i = 0; i < n; ++i) nf += fabs(wA[i] - tmp[i]) + fabs(c.b[i] - tmp[i]);
-    nf += SMALL_;
+    nf += SOLVER_SMALL;
     double s = 0; for (int i = 0; i < n; ++i) s += fabs(rA[i]);
     const double init = s / nf; double fin = init;
-    auto conv = [&](double fr) { return fr < c.tol || (c.relTol > SMALL_ && fr < c.relTol * init); };
+    auto conv = [&](double fr) { return converged(fr, init, c.tol, c.relTol); };
     if (conv(fin)) return;
     for (int i = 0; i < n; ++i) rD[i] = c.d[i];
     for (int f = 0; f < nF; ++f) rD[c.u[f]] -= c.up[f] * c.up[f] / rD[c.l[f]];
@@ -596,7 +606,7 @@ __global__ void kCoarsestPCG(CoarsestArgs c)
         else { const double beta = wArA / wArAold; for (int i = 0; i < n; ++i) pA[i] = wA[i] + beta * pA[i]; }
         amul(pA, wA);
         double wApA = 0; for (int i = 0; i < n; ++i) wApA += wA[i] * pA[i];
-        if (fabs(wApA) / nf < VSMALL_) break;
+        if (fabs(wApA) / nf < VSMALL) break;
         const double alpha = wArA / wApA;
         for (int i = 0; i < n; ++i) { c.x[i] += alpha * pA[i]; rA[i] -= alpha * wA[i]; }
         s = 0; for (int i = 0; i < n; ++i) s += fabs(rA[i]);
@@ -611,7 +621,7 @@ static void gamgScale(const LduView& A, double* field, double* Acf, const double
     devSum<2>(A.n, [=] __device__(long i, double* a) { a[0] += field[i] * source[i]; a[1] += field[i] * Acf[i]; }, sc);
     forEach(A.n, [=] __device__(long i) {
         const double s1 = sc[1];
-        const double sf = sc[0] / (s1 >= 0 ? s1 + VSMALL_ : s1 - VSMALL_);
+        const double sf = sc[0] / (s1 >= 0 ? s1 + VSMALL : s1 - VSMALL);
         field[i] = sf * field[i] + (source[i] - sf * Acf[i]) / A.d[i];
     });
 }
@@ -653,8 +663,7 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
         forEach(g.addr.nF, [=] __device__(long f) { double s = 0.0; for (int q = gfS[f]; q < gfS[f + 1]; ++q) s += fu[gf[q]]; cu[f] = s; });
     }
     // smoothers: DIC reciprocal diagonals (DIC / DICGaussSeidel)
-    const bool dic = ctl.smoother == "DIC" || ctl.smoother == "DICGaussSeidel";
-    if (dic) {
+    if (usesDic(ctl.smoother)) {
         if (!reuseMatrix) dicReciprocalD(a0, A, rD);
         if (!reuseCoarse) for (int k = 1; k <= K; ++k) dicReciprocalD(L[k].addr, view(L[k].addr, L[k].d, L[k].up, nullptr, coloured), L[k].rD);
     }

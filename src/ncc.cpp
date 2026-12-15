@@ -21,15 +21,6 @@ namespace fs = std::filesystem;
 namespace gf {
 
 namespace {
-inline V3 sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
-inline V3 add(const V3& a, const V3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
-inline V3 mul(double s, const V3& a) { return {s * a[0], s * a[1], s * a[2]}; }
-inline double dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-inline V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
-inline double mag(const V3& a) { return std::sqrt(dot(a, a)); }
-inline V3 at(const std::vector<double>& v, int n, int i) { return {v[i], v[n + i], v[2 * n + i]}; }
-inline void put(std::vector<double>& v, int n, int i, const V3& x) { v[i] = x[0]; v[n + i] = x[1]; v[2 * n + i] = x[2]; }
-
 // one face as written by gfNccExport
 #pragma pack(push, 1)
 struct Rec { int32_t cell, nbr; double S[3], C[3], phi, w, dc, ndc, k[3]; };
@@ -70,10 +61,7 @@ void runVerbose(const std::string& cmd)
 
 V3 SlidingMesh::rotate(const V3& p, double angle, bool vector) const
 {
-    const V3 r = vector ? p : sub(p, origin_);
-    const double c = std::cos(angle), s = std::sin(angle);
-    const V3 q = add(add(mul(c, r), mul(s, cross(axis_, r))), mul((1 - c) * dot(axis_, r), axis_));
-    return vector ? q : add(q, origin_);
+    return rotateAbout(p, origin_, axis_, std::cos(angle), std::sin(angle), vector);
 }
 
 void SlidingMesh::init(const Mesh& base, const V3& origin, const V3& axisOmega)
@@ -170,18 +158,24 @@ void SlidingMesh::writeSplitCase(const std::string& dir, double degPerStep, int 
         std::ofstream f(dir + "/constant/dynamicMeshDict"); foamHeader(f, "dictionary", "dynamicMeshDict"); f.precision(17);
         f << "mover\n{\n type motionSolver;\n libs (\"libfvMotionSolvers.so\");\n motionSolver solidBody;\n cellZone rotatingZone;\n"
              " solidBodyMotionFunction rotatingMotion;\n origin (" << origin_[0] << ' ' << origin_[1] << ' ' << origin_[2] << ");\n axis ("
-          << axis_[0] << ' ' << axis_[1] << ' ' << axis_[2] << ");\n omega " << degPerStep * std::acos(-1.0) / 180.0 << " [rad/s];\n}\n";
+          << axis_[0] << ' ' << axis_[1] << ' ' << axis_[2] << ");\n omega " << degPerStep * PI / 180.0 << " [rad/s];\n}\n";
     }
+}
+
+void SlidingMesh::setStepAngle(double degPerStep)
+{
+    const double n = 360.0 / degPerStep;
+    if (!(degPerStep > 0) || std::fabs(n - std::llround(n)) > 1e-9) throw std::runtime_error("deg/step must divide 360 degrees");
+    nPos_ = int(std::llround(n)); degPerStep_ = degPerStep;
+    symmetric_ = nPos_ % 2 == 0 && !std::getenv("GF_NO_SYMMETRY") && findSymmetry();
+    nStored_ = symmetric_ ? nPos_ / 2 : nPos_;
 }
 
 void SlidingMesh::preprocess(const std::string& cacheDir, double degPerStep, const std::string& toolsDir, const std::string& buildDir,
                              const std::string& image, bool force)
 {
-    const double n = 360.0 / degPerStep;
-    if (!(degPerStep > 0) || std::fabs(n - std::llround(n)) > 1e-9) throw std::runtime_error("deg/step must divide 360 degrees");
-    nPos_ = int(std::llround(n)); degPerStep_ = degPerStep; cache_ = cacheDir;
-    symmetric_ = nPos_ % 2 == 0 && !std::getenv("GF_NO_SYMMETRY") && findSymmetry();
-    nStored_ = symmetric_ ? nPos_ / 2 : nPos_;
+    setStepAngle(degPerStep);
+    cache_ = cacheDir;
 
     // identifies the mesh, zone and rotation the cache was made for
     uint64_t h = 1469598103934665603ull;
@@ -261,7 +255,7 @@ bool SlidingMesh::findSymmetry()
 {
     const Mesh& b = base_;
     const int nC = b.nCells, nF = b.nFaces;
-    const double tol = 1e-8, pi = std::acos(-1.0);
+    const double tol = 1e-8;
     auto cellKey = [](long long x, long long y, long long z) { return uint64_t(x) * 73856093ull ^ uint64_t(y) * 19349663ull ^ uint64_t(z) * 83492791ull; };
     // match each item of `items` to the item whose point is the half-turn image of its own point
     auto match = [&](const std::vector<int>& items, const std::vector<double>& xyz, int stride, std::vector<int>& perm) {
@@ -270,7 +264,7 @@ bool SlidingMesh::findSymmetry()
         auto q = [&](double v) { return (long long)std::floor(v / h); };
         for (int i : items) { const V3 p = at(xyz, stride, i); grid.insert({cellKey(q(p[0]), q(p[1]), q(p[2])), i}); }
         for (int i : items) {
-            const V3 p = rotate(at(xyz, stride, i), pi, false);
+            const V3 p = rotate(at(xyz, stride, i), PI, false);
             int found = -1;
             for (int dx = -1; dx <= 1 && found < 0; ++dx) for (int dy = -1; dy <= 1 && found < 0; ++dy) for (int dz = -1; dz <= 1 && found < 0; ++dz) {
                 auto r = grid.equal_range(cellKey(q(p[0]) + dx, q(p[1]) + dy, q(p[2]) + dz));
@@ -302,7 +296,7 @@ bool SlidingMesh::findSymmetry()
     return true;
 }
 
-double SlidingMesh::angleOfFile(int file) const { return (file % nPos_) * degPerStep_ * std::acos(-1.0) / 180.0; }
+double SlidingMesh::angleOfFile(int file) const { return (file % nPos_) * degPerStep_ * PI / 180.0; }
 
 double SlidingMesh::interfaceArea() const
 {

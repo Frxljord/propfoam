@@ -1,5 +1,6 @@
 // ldu.cu: see ldu.cuh
 #include "ldu.cuh"
+#include "levels.hpp"
 
 #include <cuda/atomic>
 #include <algorithm>
@@ -8,17 +9,6 @@
 namespace gf {
 
 // ===================================================================== addressing
-static std::vector<int> levelOrder(const std::vector<int>& level, int nLevels, std::vector<int>& start)
-{
-    start.assign(nLevels + 1, 0);
-    std::vector<int> order(level.size());
-    for (int v : level) ++start[v + 1];
-    for (int i = 0; i < nLevels; ++i) start[i + 1] += start[i];
-    std::vector<int> fill(start.begin(), start.end() - 1);
-    for (size_t c = 0; c < level.size(); ++c) order[fill[level[c]]++] = int(c);  // stable: ascending cell in level
-    return order;
-}
-
 void LduAddr::build(int nCells, const std::vector<int>& lower, const std::vector<int>& upper)
 {
     n = nCells; nF = int(lower.size());
@@ -28,14 +18,11 @@ void LduAddr::build(int nCells, const std::vector<int>& lower, const std::vector
     for (int f = 0; f < nF; ++f) { ++ownS[lower[f] + 1]; ++loS[upper[f] + 1]; }
     for (int c = 0; c < n; ++c) { ownS[c + 1] += ownS[c]; loS[c + 1] += loS[c]; }
     { std::vector<int> fill(loS.begin(), loS.end() - 1); for (int f = 0; f < nF; ++f) loF[fill[upper[f]]++] = f; }
-    // dependency levels: forward (via lower neighbours, faces ascending), backward (via upper neighbours)
-    std::vector<int> fl(n, 0), bl(n, 0);
-    for (int f = 0; f < nF; ++f) fl[upper[f]] = std::max(fl[upper[f]], fl[lower[f]] + 1);
-    for (int f = nF - 1; f >= 0; --f) bl[lower[f]] = std::max(bl[lower[f]], bl[upper[f]] + 1);
-    nFwdLevels = n ? *std::max_element(fl.begin(), fl.end()) + 1 : 0;
-    nBwdLevels = n ? *std::max_element(bl.begin(), bl.end()) + 1 : 0;
+    std::vector<int> fl, bl;
+    dependencyLevels(n, lower, upper, fl, bl);
     l.upload(lower); u.upload(upper); ownStart.upload(ownS); loStart.upload(loS); loFace.upload(loF);
-    fwdOrder.upload(levelOrder(fl, nFwdLevels, fwdLevelStart)); bwdOrder.upload(levelOrder(bl, nBwdLevels, bwdLevelStart));
+    fwdOrder.upload(levelOrder(fl, fwdLevelStart)); bwdOrder.upload(levelOrder(bl, bwdLevelStart));
+    nFwdLevels = int(fwdLevelStart.size()) - 1; nBwdLevels = int(bwdLevelStart.size()) - 1;
     maxFwdWidth = maxBwdWidth = 0;
     for (int k = 0; k < nFwdLevels; ++k) maxFwdWidth = std::max(maxFwdWidth, fwdLevelStart[k + 1] - fwdLevelStart[k]);
     for (int k = 0; k < nBwdLevels; ++k) maxBwdWidth = std::max(maxBwdWidth, bwdLevelStart[k + 1] - bwdLevelStart[k]);
@@ -51,7 +38,7 @@ void LduAddr::build(int nCells, const std::vector<int>& lower, const std::vector
         if (k == nCol) { ++nCol; used.push_back(-1); }
         col[cc] = k;
     }
-    colour.upload(col); colourOrder.upload(levelOrder(col, nCol, colourStart));
+    colour.upload(col); colourOrder.upload(levelOrder(col, colourStart));
 }
 
 // ===================================================================== wavefront

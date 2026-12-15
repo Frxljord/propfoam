@@ -1,8 +1,9 @@
 // periodic.cpp: 180-degree rotational periodicity of a half domain (see Periodic in mesh.hpp).
 //
 // The patch pair comes from system/createNonConformalCouplesDict, as OpenFOAM's createNonConformalCouples takes
-// it. Both patches lie in one plane through the rotation axis; they need not match face for face. Faces of the
-// second patch are turned by 180 degrees and clipped against those of the first in that plane:
+// it. Patches that match face for face under the rotation are coupled directly, whatever their shape. Otherwise both
+// lie in one plane through the rotation axis, and faces of the second patch are turned by 180 degrees and clipped
+// against those of the first in that plane:
 //   coupled face   one internal face per overlapping pair, in the frame of its owner cell
 //   leftover       any unmatched area of a patch face becomes a slip face (patch nccWallPeriodic), so that
 //                  every cell stays closed; there is none where the two patches cover each other
@@ -18,7 +19,6 @@
 namespace gf {
 
 namespace {
-inline V3 at(const std::vector<double>& v, int n, int i) { return {v[i], v[n + i], v[2 * n + i]}; }
 
 struct Spec { bool found = false; std::string a, b; V3 axis{0, 0, 0}, centre{0, 0, 0}; };
 
@@ -70,15 +70,37 @@ void Mesh::couplePeriodic(const std::string& caseDir)
     auto CC = [&](int c) { return at(C, nC, c); };
     auto point = [&](int p) { return V3{points[3 * p], points[3 * p + 1], points[3 * p + 2]}; };
 
+    // Faces that are images of each other one to one (a half cut out of a rotationally symmetric mesh) are coupled
+    // directly; their surface may be warped. Otherwise the patches are clipped against each other in their plane.
+    std::vector<int> image(pb.size, -1);   // face of the first patch that the turned face of the second one is
+    bool matched = pa.size == pb.size;
+    if (matched) {
+        std::vector<std::pair<double, int>> byU;
+        for (int i = 0; i < pa.size; ++i) byU.push_back({Cf[pa.start + i], i});
+        std::sort(byU.begin(), byU.end());
+        std::vector<char> taken(pa.size, 0);
+        for (int j = 0; j < pb.size && matched; ++j) {
+            const int fb = pb.start + j;
+            const V3 x = per.rotate(FC(fb));
+            const double tol = 1e-4 * std::sqrt(magSf[fb]);
+            for (auto it = std::lower_bound(byU.begin(), byU.end(), std::make_pair(x[0] - tol, -1)); it != byU.end() && it->first <= x[0] + tol; ++it) {
+                const int i = it->second, fa = pa.start + i;
+                if (!taken[i] && mag(sub(FC(fa), x)) <= tol && std::fabs(magSf[fa] - magSf[fb]) <= 1e-6 * magSf[fb]) { image[j] = i; taken[i] = 1; break; }
+            }
+            matched = image[j] >= 0;
+        }
+    }
+
     // the plane: n out of the domain through the first patch, (u, v) coordinates in it
     V3 n{0, 0, 0};
     for (int i = 0; i < pa.size; ++i) n = add(n, FA(pa.start + i));
     n[axis] = 0;
+    if (matched && !(mag(n) > 0)) n[(axis + 1) % 3] = 1;   // unused
     if (!(mag(n) > 0)) throw std::runtime_error("periodic: the patches must lie in a plane through the rotation axis");
     n = mul(1.0 / mag(n), n);
     V3 u{0, 0, 0}; u[axis] = 1;
     const V3 v = cross(n, u);
-    for (const Patch* p : {&pa, &pb}) for (int i = 0; i < p->size; ++i) {
+    if (!matched) for (const Patch* p : {&pa, &pb}) for (int i = 0; i < p->size; ++i) {
         const int f = p->start + i;
         const double tol = 1e-3 * std::sqrt(magSf[f]);
         for (int j = faceOffsets[f]; j < faceOffsets[f + 1]; ++j)
@@ -106,14 +128,14 @@ void Mesh::couplePeriodic(const std::string& caseDir)
     };
     std::vector<Poly> A(pa.size);
     double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
-    for (int i = 0; i < pa.size; ++i) {
+    for (int i = 0; i < pa.size && !matched; ++i) {
         A[i] = polygon(pa.start + i, false);
         for (int d = 0; d < 2; ++d) { lo[d] = std::min(lo[d], A[i].lo[d]); hi[d] = std::max(hi[d], A[i].hi[d]); }
     }
     const int nBin = std::max(1, std::min(1024, int(std::sqrt(double(pa.size)))));
     auto bin = [&](double x, int d) { return std::clamp(int((x - lo[d]) / (hi[d] - lo[d]) * nBin), 0, nBin - 1); };
     std::vector<std::vector<int>> grid(size_t(nBin) * nBin);
-    for (int i = 0; i < pa.size; ++i)
+    for (int i = 0; i < pa.size && !matched; ++i)
         for (int k = bin(A[i].lo[0], 0); k <= bin(A[i].hi[0], 0); ++k)
             for (int l = bin(A[i].lo[1], 1); l <= bin(A[i].hi[1], 1); ++l) grid[size_t(k) * nBin + l].push_back(i);
 
@@ -123,7 +145,22 @@ void Mesh::couplePeriodic(const std::string& caseDir)
     for (int i = 0; i < pa.size; ++i) leftA[i] = FA(pa.start + i);
     for (int j = 0; j < pb.size; ++j) leftB[j] = FA(pb.start + j);
     std::vector<int> seen(pa.size, -1), cand;
-    for (int j = 0; j < pb.size; ++j) {
+    // one coupled face, from S (out of the first patch's cell) and centre x
+    auto couple = [&](int i, int j, double area, V3 S, V3 x) {
+        const int fa = pa.start + i, fb = pb.start + j;
+        leftA[i] = sub(leftA[i], S);
+        leftB[j] = add(leftB[j], mul(1.0, V3{per.sign[0] * S[0], per.sign[1] * S[1], per.sign[2] * S[2]}));
+        const int ca = owner[fa], cb = owner[fb];
+        if (ca == cb) throw std::runtime_error("periodic: a cell is its own periodic neighbour (cells must not straddle the axis)");
+        Couple c{std::min(ca, cb), std::max(ca, cb), i, j, ca < cb, area, S, x, fa};
+        if (!c.aOwner) {   // seen from the cell on the second patch: turn, and point out of it
+            c.S = {-per.sign[0] * S[0], -per.sign[1] * S[1], -per.sign[2] * S[2]};
+            c.Cf = per.rotate(x); c.labels = fb;
+        }
+        couples.push_back(c);
+    };
+    for (int j = 0; j < pb.size && matched; ++j) { const int fa = pa.start + image[j]; couple(image[j], j, magSf[fa], FA(fa), FC(fa)); }
+    for (int j = 0; j < pb.size && !matched; ++j) {
         const int fb = pb.start + j;
         const Poly B = polygon(fb, true);
         cand.clear();
@@ -154,16 +191,7 @@ void Mesh::couplePeriodic(const std::string& caseDir)
                 S = mul(area / magSf[fa], FA(fa));
                 x = add(spec.centre, add(mul(mu / area, u), mul(mv / area, v)));
             }
-            leftA[i] = sub(leftA[i], S);
-            leftB[j] = add(leftB[j], mul(1.0, V3{per.sign[0] * S[0], per.sign[1] * S[1], per.sign[2] * S[2]}));
-            const int ca = owner[fa], cb = owner[fb];
-            if (ca == cb) throw std::runtime_error("periodic: a cell is its own periodic neighbour (cells must not straddle the axis)");
-            Couple c{std::min(ca, cb), std::max(ca, cb), i, j, ca < cb, area, S, x, fa};
-            if (!c.aOwner) {   // seen from the cell on the second patch: turn, and point out of it
-                c.S = {-per.sign[0] * S[0], -per.sign[1] * S[1], -per.sign[2] * S[2]};
-                c.Cf = per.rotate(x); c.labels = fb;
-            }
-            couples.push_back(c);
+            couple(i, j, area, S, x);
         }
     }
     if (couples.empty()) throw std::runtime_error("periodic: the two patches do not overlap under the rotation");

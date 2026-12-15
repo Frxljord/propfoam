@@ -1,21 +1,11 @@
 // test_gpumover CASE [deg-per-step] [positions]: the device mover against mover.cpp at positions spread over
 // every stored angle. Face lists and sweep orders must be identical, geometry equal to round-off.
 #include "../src/gpumover.cuh"
+#include "../src/levels.hpp"
 #include <cmath>
 #include <cstdio>
 #include <string>
 using namespace gf;
-
-static std::vector<int> order(const std::vector<int>& level)
-{
-    int n = 0;
-    for (int v : level) n = std::max(n, v + 1);
-    std::vector<int> start(n + 1, 0), out(level.size());
-    for (int v : level) ++start[v + 1];
-    for (int i = 0; i < n; ++i) start[i + 1] += start[i];
-    for (int c = 0; c < int(level.size()); ++c) out[start[level[c]]++] = c;
-    return out;
-}
 
 int main(int argc, char** argv)
 {
@@ -54,14 +44,13 @@ int main(int argc, char** argv)
         geo(q.cCore, p.cGeo); geo(q.bCore, p.bGeo);
         // sweep levels as the host computes them
         const int nI = int(s.regular().size() + p.cSlot.size());
-        std::vector<int> l(nI), u(nI), fl(b.nCells, 0), bl(b.nCells, 0);
+        std::vector<int> l(nI), u(nI), fl, bl, start;
         for (int f = 0, c = 0, r = 0; f < nI; ++f) {
             if (c < int(p.cSlot.size()) && p.cSlot[c] == f) { l[f] = p.cOwn[c]; u[f] = p.cNei[c]; ++c; }
             else { const int bf = s.regular()[r++]; l[f] = b.owner[bf]; u[f] = b.neighbour[bf]; }
         }
-        for (int f = 0; f < nI; ++f) fl[u[f]] = std::max(fl[u[f]], fl[l[f]] + 1);
-        for (int f = nI - 1; f >= 0; --f) bl[l[f]] = std::max(bl[l[f]], bl[u[f]] + 1);
-        ints(q.fwd, order(fl)); ints(q.bwd, order(bl));
+        dependencyLevels(b.nCells, l, u, fl, bl);
+        ints(q.fwd, levelOrder(fl, start)); ints(q.bwd, levelOrder(bl, start));
         mismatches += bad;
         if (bad) std::printf("position %d: %ld mismatches\n", file, bad);
     }

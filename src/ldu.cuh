@@ -9,6 +9,7 @@
 // Cells within a level are independent; each cell retains OpenFOAM's operation order.
 #pragma once
 #include "gpu.cuh"
+#include "solver_ctl.hpp"
 
 #include <string>
 #include <vector>
@@ -98,22 +99,6 @@ void dicReciprocalD(const LduAddr& a, const LduView& A, double* rD);            
 void dicPrecondition(const LduAddr& a, const LduView& A, const double* rD, const double* r, double* w);
 void dicSmooth(const LduAddr& a, const LduView& A, const double* rD, double* psi, const double* b, double* rA, int nSweeps);
 
-// ---- solver controls / performance (lduMatrix::solver::readControls + solver-specific entries)
-struct SolverCtl {
-    std::string name = "smoothSolver";       // smoothSolver | GAMG | PCG | PBiCGStab
-    std::string smoother = "symGaussSeidel"; // smoothSolver / GAMG
-    std::string preconditioner = "DIC";      // PCG
-    double tol = 1e-6, relTol = 0;
-    int maxIter = 1000, minIter = 0, nSweeps = 1;
-    // GAMG
-    int nCellsInCoarsestLevel = 10, mergeLevels = 1, nPreSweeps = 0, nPostSweeps = 2, postSweepsLevelMultiplier = 1,
-        maxPostSweeps = 4, nFinestSweeps = 2;
-    bool cacheAgglomeration = true, interpolateCorrection = false, scaleCorrection = true, directSolveCoarsest = false;
-    std::string agglomerator = "faceAreaPair";
-    int chebyDegree = 3;              // polynomial degree per smoothing sweep
-    double chebyRatio = 20;           // target interval [lambdaMax/ratio, lambdaMax]
-};
-struct Perf { double init = 0, fin = 0; int iters = 0; };
 // solver performance and loop state, kept in device memory (no host synchronisation per solve)
 struct SolveState { double nf, init, fin, wArA, wArAold, alpha; int iters, singular; };
 

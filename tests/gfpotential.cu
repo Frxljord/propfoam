@@ -3,13 +3,9 @@
 //        [--start T] [--write DIR] [--p-backend amgx|native] [--amgx-config CONFIG]
 // Like potentialFoam, the fields are written into the start time directory (U is overwritten) unless --write is given.
 #include "../src/potential.cuh"
-#ifdef GF_AMGX
-#include "../src/amgx_pressure.cuh"
-#endif
-#include <chrono>
-#include <cstdio>
-#include <filesystem>
+#include "cli.hpp"
 using namespace gf;
+using namespace gf::cli;
 
 // startFrom / startTime of controlDict, as Time does
 static std::string startTimeOf(const std::string& cs)
@@ -71,31 +67,29 @@ int main(int argc, char** argv)
     if (backend != "amgx" && backend != "native") { std::fprintf(stderr, "unknown pressure backend: %s\n", backend.c_str()); return 2; }
     try {
         const auto T0 = std::chrono::steady_clock::now();
-        auto since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
         if (start.empty()) start = startTimeOf(cs);
         Mesh hm; hm.read(cs, "", false);
         PotentialFlow S(hm, cs, start, opt);
 #ifdef GF_AMGX
         std::unique_ptr<AmgxPressure> amgx;
         if (backend == "amgx") {
-            if (amgxConfig.empty())
-                amgxConfig = (std::filesystem::read_symlink("/proc/self/exe").parent_path().parent_path() / "configs/amgx_pressure_fp64.json").string();
-            if (!std::filesystem::is_regular_file(amgxConfig)) { std::fprintf(stderr, "AMGX configuration not found: %s\n", amgxConfig.c_str()); return 2; }
-            amgx = std::make_unique<AmgxPressure>(hm, S.ofs, amgxConfig, S.solPhi);
-            S.pressureSolve = [&](const double* d, const double* u, const double* b, double* x, const SolverCtl& c, bool reuse) { return amgx->solve(d, u, b, x, c, reuse); };
+            if (amgxConfig.empty()) amgxConfig = defaultAmgxConfig();
+            requireAmgxConfig(amgxConfig);
+            amgx = useAmgx(S, hm, amgxConfig, S.solPhi);
         }
 #endif
         CK(cudaDeviceSynchronize());
         std::printf("gfpotential: %d cells, %d faces, %zu MRF zone(s), %d non-orthogonal correctors | setup %.2f s\n\nCalculating potential flow\n",
-                    hm.nCells, hm.nFaces, S.zones.size(), S.nNonOrth, since(T0));
+                    hm.nCells, hm.nFaces, S.zones.size(), S.nNonOrth, secondsSince(T0));
         const auto T1 = std::chrono::steady_clock::now();
         S.solve();
         CK(cudaDeviceSynchronize());
-        const double tSolve = since(T1);
+        const double tSolve = secondsSince(T1);
         const auto T2 = std::chrono::steady_clock::now();
         const std::string out = writeDir.empty() ? cs + "/" + start : writeDir;
         S.write(out);
-        std::printf("\nwritten to %s\nsolve %.2f s, write %.2f s, total %.2f s\nEnd\n", out.c_str(), tSolve, since(T2), since(T0));
-    } catch (const std::exception& e) { std::fprintf(stderr, "gfpotential: %s\n", e.what()); return 1; }
+        std::printf("\nwritten to %s\nsolve %.2f s, write %.2f s, total %.2f s\nEnd\n", out.c_str(), tSolve, secondsSince(T2), secondsSince(T0));
+    } catch (const UsageError& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
+    catch (const std::exception& e) { std::fprintf(stderr, "gfpotential: %s\n", e.what()); return 1; }
     return 0;
 }

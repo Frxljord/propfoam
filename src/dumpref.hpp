@@ -1,5 +1,7 @@
 // dumpref.hpp: reader for gfSimpleFoam reference dumps + comparison metrics.
 #pragma once
+#include "mesh.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -27,6 +29,24 @@ struct DumpDir {
         return a;
     }
 };
+// The first pressure system of a dumped iteration, boundary coefficients folded into diagonal and source.
+struct PressureSystem { std::vector<double> diag, source, upper, x0; };
+// false: the dump does not match the mesh
+inline bool loadPressureSystem(const DumpDir& dump, const Mesh& m, PressureSystem& s)
+{
+    const std::string eqn = "S.pEqn0";
+    s.diag = dump.get(eqn + ".diag").v; s.source = dump.get(eqn + ".source").v;
+    s.upper = dump.get(eqn + ".upper").v; s.x0 = dump.get("S.p_bc").v;
+    const size_t n = size_t(m.nCells);
+    if (s.diag.size() != n || s.source.size() != n || s.x0.size() != n || s.upper.size() != size_t(m.nInternalFaces)) return false;
+    for (auto& p : m.patches) {
+        const auto ic = dump.get(eqn + ".ic." + p.name).v, bc = dump.get(eqn + ".bc." + p.name).v;
+        if (ic.size() != size_t(p.size) || bc.size() != ic.size()) return false;
+        for (int j = 0; j < p.size; ++j) { const int c = m.owner[p.start + j]; s.diag[c] += ic[j]; s.source[c] += bc[j]; }
+    }
+    return true;
+}
+
 // comparison of component-major (SoA) data `soa` (nc blocks of n) against element-major reference
 struct Cmp { double maxAbs = 0, refMax = 0, rel = 0, maxRelElem = 0; long worst = -1; };
 inline Cmp compareSoA(const std::vector<double>& soa, const DumpArray& ref, long n, int nc, double relFloor = 1e-12)

@@ -179,12 +179,42 @@ void fvmLaplacian(const DM& m, Matrix& M, int comp0, Field& F, const double* gMS
     for (int c = 0; c < nc; ++c) {
         const double* fc = ffc + size_t(c) * m.nF;
         forEach(nC, [=] __device__(long cell) {
-            double s = 0.0;
-            for (int k = mm.cfs[cell]; k < mm.cfs[cell + 1]; ++k) { const int f = mm.cf[k]; if (f >= mm.nI || mm.own[f] == cell) s += fc[f]; else s -= (nc == 3 ? mm.sg(c, f) : 1.0) * fc[f]; }
+            const double s = faceSum(mm, cell, fc, nc == 3 ? c : -1);
             src[(comp0 + c) * nC + cell] -= sign * (mm.V[cell] * (s / mm.V[cell]));
         });
     }
     if (storeFFC) { if (M.ffc.n != size_t(nI)) M.ffc.alloc(nI); CK(cudaMemcpyAsync(M.ffc.p, ffc, sizeof(double) * nI, cudaMemcpyDeviceToDevice, curStream())); }
+}
+
+void surfaceIntegrate(const DM& m, const double* ssf, double* out)
+{
+    DM mm = m;
+    forEach(m.nC, [=] __device__(long c) { out[c] = faceSum(mm, c, ssf) / mm.V[c]; });
+}
+
+void segregatedSystem(const DM& m, const Matrix& M, int c, double* d, double* b)
+{
+    DM mm = m; const int nC = m.nC, nB = m.nB;
+    const double *dg = M.diag, *ic = M.ic, *bc = M.bc, *src = M.source;
+    forEach(nC, [=] __device__(long cell) {
+        double dd = dg[cell], bb = src[c * nC + cell];
+        forBoundaryFaces(mm, cell, [&](int, int j) {   // boundary faces in patch order (addBoundaryDiag/Source)
+            dd += ic[c * nB + j]; bb += bc[c * nB + j];
+        });
+        d[cell] = dd; b[cell] = bb;
+    });
+}
+
+void subtractMatrixFlux(const DM& m, const Matrix& M, const double* psi, const double* from, double* out)
+{
+    DM mm = m;
+    const double *up = M.upper, *ic = M.ic, *bc = M.bc, *ffc = M.ffc;
+    forEach(m.nF, [=] __device__(long f) {
+        double fl;
+        if (f < mm.nI) fl = up[f] * psi[mm.nei[f]] - up[f] * psi[mm.own[f]] + ffc[f];
+        else { const long j = f - mm.nI; fl = ic[j] * psi[mm.own[f]] - bc[j]; }
+        out[f] = from[f] - fl;
+    });
 }
 
 } // namespace gf

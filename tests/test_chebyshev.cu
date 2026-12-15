@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cmath>
 using namespace gf;
-SumBuf& gf::SB() { static SumBuf b; return b; }
 
 int main()
 {

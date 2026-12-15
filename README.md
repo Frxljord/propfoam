@@ -66,7 +66,7 @@ Momentum and turbulence always use the native FP64 implementations. The pressure
 - `--amgx-config PATH` replaces the bundled [`configs/amgx_pressure_fp64.json`](configs/amgx_pressure_fp64.json).
 - AMGX options and native smoother controls cannot be mixed. `--p-smoother Chebyshev` selects the native backend.
 - The case's pressure tolerances, maximum iterations, boundary contributions and previous pressure initial guess are preserved.
-- Every AMGX solution is checked against the true FP64 OpenFOAM residual and original `normFactor`. A missed criterion is an error; there is no silent fallback.
+- Every AMGX solution is measured against the true FP64 OpenFOAM residual and original `normFactor`. By default a missed criterion prints one warning and the run continues; `--strict-pressure` makes it an error. Non-finite residuals are always an error.
 
 ### Without AMGX
 
@@ -195,7 +195,7 @@ nonConformalCouples
 }
 ```
 
-- The patches are of type `patch`, lie in one plane through the axis, and need not match face for face. Their entries in the field files are `zeroGradient`; `gfrun` takes no values from them.
+- The patches are of type `patch`. If they match face for face under the rotation they may have any shape, such as the warped surface between the two blade sectors of a symmetric mesh; otherwise they lie in one plane through the axis and need not match. Their entries in the field files are `zeroGradient`; `gfrun` takes no values from them.
 - The axis must be a coordinate axis and equal to the MRF axis. Steady and transient MRF work; moving meshes do not.
 - `forces.csv` holds the simulated half. Axial force and moment of the rotor are twice it, and `gfrun` prints them at the end.
 - Acoustics includes the rotated half of the surface.

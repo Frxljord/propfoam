@@ -25,6 +25,7 @@ struct Entry {
     std::vector<Token> tokens;      // primitive entry tokens (without ';')
     std::shared_ptr<Dict> dict;     // or sub-dictionary
     bool isDict() const { return bool(dict); }
+    std::string text() const;         // the tokens joined by single spaces
 };
 struct Dict {
     std::vector<std::pair<std::string, Entry>> entries; // ordered

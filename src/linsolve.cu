@@ -5,24 +5,9 @@
 
 namespace gf {
 
-__global__ void kSpmv(DM m, const double* d, const double* val, const double* x, double* yv)
-{
-    FOR_N(c, m.nC);
-    double s = d[c] * x[c];
-    for (int k = m.rowStart[c]; k < m.rowStart[c + 1]; ++k) s += val[k] * x[m.colIdx[k]];
-    yv[c] = s;
-}
-__global__ void kSumA(DM m, const double* d, const double* val, double* s)
-{
-    FOR_N(c, m.nC);
-    double a = d[c];
-    for (int k = m.rowStart[c]; k < m.rowStart[c + 1]; ++k) a += val[k];
-    s[c] = a;
-}
-
 LinearSolver::LinearSolver(const DM& mm) : m(mm)
 {
-    for (auto* a : {&r, &r0, &pv, &v, &s, &t, &z, &y, &tmp}) a->alloc(m.nC);
+    for (auto* a : {&r, &r0, &pv, &v, &s, &t, &z, &y}) a->alloc(m.nC);
 }
 
 __device__ inline double rowAx(const DM& m, const double* d, const double* val, const double* x, long c)
@@ -32,7 +17,7 @@ __device__ inline double rowAx(const DM& m, const double* d, const double* val, 
     return s;
 }
 
-// OpenFOAM lduMatrix::solver::normFactor with Ax given; also returns sum|b - Ax| and leaves r = b - Ax.
+// Ax = A x, r = b - Ax, nf = OpenFOAM lduMatrix::solver::normFactor, res = normalised sum|r|.
 // 2 host syncs (gAverage(psi), then the fused sums).
 static void initResidual(const DM& m, const double* d, const double* val, const double* b, const double* x, double* Ax, double* r, double& nf, double& res)
 {
@@ -47,25 +32,10 @@ static void initResidual(const DM& m, const double* d, const double* val, const 
         a[0] += fabs(ax - t) + fabs(b[i] - t);
         a[1] += fabs(b[i] - ax);
     }, s);
-    nf = s[0] + 1e-20; res = s[1] / nf;
+    nf = s[0] + SOLVER_SMALL; res = s[1] / nf;
 }
 
-double LinearSolver::normFactor(const double* d, const double* val, const double* b, const double* x, const double*)
-{
-    double nf, res; initResidual(m, d, val, b, x, y, r, nf, res); return nf;
-}
-
-double LinearSolver::residual(const double* d, const double* val, const double* b, const double* x, double& nf)
-{
-    double res; initResidual(m, d, val, b, x, y, tmp, nf, res); return res;
-}
-
-static inline bool converged(double fin, double init, const SolverCtl& c)
-{
-    return fin < c.tol || (c.relTol > 1e-20 && fin < c.relTol * init);
-}
-
-// PCG (Jacobi or external preconditioner) and right-Jacobi BiCGStab, OpenFOAM normalisation and convergence test.
+// Jacobi PCG and right-Jacobi BiCGStab, OpenFOAM normalisation and convergence test.
 Perf LinearSolver::solve(const double* d, const double* val, const double* b, double* x, bool symmetric, const SolverCtl& ctl)
 {
     const int n = m.nC; DM mm = m;
@@ -74,14 +44,12 @@ Perf LinearSolver::solve(const double* d, const double* val, const double* b, do
     double *rr = r, *pp = pv, *zz = z, *q = v;
     initResidual(m, d, val, b, x, y, rr, nf, P.init);
     P.fin = P.init;
-    auto more = [&]() { return (P.iters < ctl.maxIter && !converged(P.fin, P.init, ctl)) || P.iters < ctl.minIter; };
+    auto more = [&]() { return (P.iters < ctl.maxIter && !converged(P.fin, P.init, ctl.tol, ctl.relTol)) || P.iters < ctl.minIter; };
     if (!more()) return P;
 
     if (symmetric) {
         // rho = z.r with z = M r
-        double rho;
-        if (prec) { prec(rr, zz); rho = sum1(n, [=] __device__(long i) { return zz[i] * rr[i]; }); }
-        else rho = sum1(n, [=] __device__(long i) { const double zi = rr[i] / d[i]; zz[i] = zi; return zi * rr[i]; });
+        double rho = sum1(n, [=] __device__(long i) { const double zi = rr[i] / d[i]; zz[i] = zi; return zi * rr[i]; });
         double rhoOld = 0.0;
         do {
             if (P.iters == 0) forEach(n, [=] __device__(long i) { pp[i] = zz[i]; });
@@ -92,16 +60,10 @@ Perf LinearSolver::solve(const double* d, const double* val, const double* b, do
             ++P.iters;
             rhoOld = rho;
             double s[2];
-            if (prec) {
-                forEach(n, [=] __device__(long i) { x[i] += alpha * pp[i]; rr[i] -= alpha * q[i]; });
-                prec(rr, zz);  // speculative: also used for the next rho (wasted only on the last iteration)
-                forEachSum<2>(n, [=] __device__(long i, double* a) { a[0] += fabs(rr[i]); a[1] += zz[i] * rr[i]; }, s);
-            } else {
-                forEachSum<2>(n, [=] __device__(long i, double* a) {
-                    x[i] += alpha * pp[i]; const double ri = rr[i] - alpha * q[i]; rr[i] = ri;
-                    const double zi = ri / d[i]; zz[i] = zi; a[0] += fabs(ri); a[1] += zi * ri;
-                }, s);
-            }
+            forEachSum<2>(n, [=] __device__(long i, double* a) {
+                x[i] += alpha * pp[i]; const double ri = rr[i] - alpha * q[i]; rr[i] = ri;
+                const double zi = ri / d[i]; zz[i] = zi; a[0] += fabs(ri); a[1] += zi * ri;
+            }, s);
             P.fin = s[0] / nf; rho = s[1];
         } while (more());
         return P;
@@ -123,7 +85,7 @@ Perf LinearSolver::solve(const double* d, const double* val, const double* b, do
         double a3[3];  // t = A z ; sums: t.t, t.s, |s|
         forEachSum<3>(n, [=] __device__(long i, double* a) { const double ti = rowAx(mm, d, val, zp, i); tt[i] = ti; a[0] += ti * ti; a[1] += ti * ss[i]; a[2] += fabs(ss[i]); }, a3);
         const double sres = a3[2] / nf;
-        if ((sres < ctl.tol || (ctl.relTol > 1e-20 && sres < ctl.relTol * P.init)) && P.iters >= ctl.minIter) {
+        if (converged(sres, P.init, ctl.tol, ctl.relTol) && P.iters >= ctl.minIter) {
             forEach(n, [=] __device__(long i) { x[i] += alpha * yy[i]; rr[i] = ss[i]; });
             P.fin = sres; return P;
         }

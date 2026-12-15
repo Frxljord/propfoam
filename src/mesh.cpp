@@ -9,13 +9,6 @@
 
 namespace gf {
 
-static inline V3 sub(const V3& a, const V3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
-static inline V3 add(const V3& a, const V3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
-static inline V3 mul(double s, const V3& a) { return {s * a[0], s * a[1], s * a[2]}; }
-static inline double dot(const V3& a, const V3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
-static inline V3 cross(const V3& a, const V3& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
-static inline double mag(const V3& a) { return std::sqrt(dot(a, a)); }
-
 int Mesh::patchID(const std::string& n) const
 {
     for (size_t i = 0; i < patches.size(); ++i) if (patches[i].name == n) return int(i);

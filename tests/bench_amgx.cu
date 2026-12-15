@@ -34,9 +34,8 @@ int main(int argc,char**argv) try {
  bool first=true; int fails=0;
  for(int arg=3;arg<argc;++arg) {
   DumpDir dump; if(!dump.open(std::string(argv[1])+"/dump/"+argv[arg])) return 2;
-  auto d=dump.get("S.pEqn0.diag").v,b=dump.get("S.pEqn0.source").v,up=dump.get("S.pEqn0.upper").v,x0=dump.get("S.p_bc").v;
-  if(d.size()!=size_t(n)||b.size()!=d.size()||x0.size()!=d.size()||up.size()!=size_t(m.nInternalFaces)) throw std::runtime_error("invalid dump");
-  for(auto&p:m.patches) { auto ic=dump.get("S.pEqn0.ic."+p.name).v,bc=dump.get("S.pEqn0.bc."+p.name).v; if(ic.size()!=size_t(p.size)||bc.size()!=ic.size()) throw std::runtime_error("invalid boundary dump"); for(int j=0;j<p.size;++j) { d[m.owner[p.start+j]]+=ic[j]; b[m.owner[p.start+j]]+=bc[j]; } }
+  PressureSystem sys; if(!loadPressureSystem(dump,m,sys)) throw std::runtime_error("invalid dump");
+  auto &d=sys.diag,&b=sys.source,&up=sys.upper,&x0=sys.x0;
   // Pressure Laplacian is negative definite: negate both matrix and RHS for PCG.
   const double sign=d[0]<0?-1:1;
   std::vector<AmgxReal> signedB(b.begin(),b.end()),guess(x0.begin(),x0.end());

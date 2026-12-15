@@ -21,7 +21,8 @@ struct GamgHierarchy;
 
 // Jacobi-preconditioned Chebyshev polynomial (symmetric definite operators).
 // bound is a device scalar: 1.05 times the Gershgorin upper bound of D^-1 A.
-void prepareChebyshev(const LduView& A, double* invD, double* bound);
+// loNb / loCoef: cache of the lower faces filled for the cached row formula (optional)
+void prepareChebyshev(const LduView& A, double* invD, double* bound, int* loNb = nullptr, double* loCoef = nullptr);
 void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
                      double* x, const double* b, double* work, int degree, double ratio, int nSweeps);
 
@@ -49,6 +50,8 @@ public:
     void skipGamgSolve(const SolverCtl& ctl);
 
 public:  // (extended __device__ lambdas need public enclosing functions)
+    void allocateWork();
+    bool agglomerate(const SolverCtl& ctl);   // agglomeration direction of this GAMG solve; advances forward_
     void smoothSolver(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st);
     void pcg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st);
     void gamg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool dir, bool reuseMatrix, bool reuseCoarse);

@@ -46,7 +46,7 @@ Acoustics::Acoustics(Simple& s, const AcousticOptions& o, long totalSteps, const
     if (opt.observers.empty()) throw std::runtime_error("acoustics: give at least one --observer X Y Z");
     if (!(opt.soundSpeed > 0)) throw std::runtime_error("acoustics: sound speed must be positive");
     if (opt.patches.empty()) opt.patches = S.forcePatchNames;
-    omegaMag = std::sqrt(cfg.Omega[0] * cfg.Omega[0] + cfg.Omega[1] * cfg.Omega[1] + cfg.Omega[2] * cfg.Omega[2]);
+    omegaMag = mag(cfg.Omega);
 
     // acoustic faces; each must rotate (cell in the rotating zone) or all must stand still
     std::vector<int> ids;
@@ -289,7 +289,7 @@ void Acoustics::finish()
     }
     // Sources from t = 0; the record starts once sound from every face has reached every observer.
     const double dt = 1.0 / opt.frequency;
-    const double period = 2 * std::acos(-1.0) / omegaMag;
+    const double period = 2 * PI / omegaMag;
     const long first = long(std::ceil(farthest() / opt.soundSpeed / dt)) + 2;
     const long window = std::max(2L, std::lround(opt.revolutions * period / dt));
     if (first + window > 50'000'000) throw std::runtime_error("acoustics: too many samples; lower the frequency");
@@ -315,7 +315,7 @@ void Acoustics::flush(int end)
     if (count <= 0) return;
     std::vector<double> thickness(size_t(nO) * count), loading(size_t(nO) * count);
     require(f1a_drain(f1a, end, thickness.data(), loading.data()));
-    const double scale = 4.0 * std::acos(-1.0);
+    const double scale = 4.0 * PI;
     for (int k = 0; k < count; ++k) {
         if (flushed + k < firstRow) continue;
         csv << times[flushed + k];

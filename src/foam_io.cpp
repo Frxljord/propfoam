@@ -193,6 +193,13 @@ static std::shared_ptr<Dict> parseDict(Lexer& L, bool topLevel)
     }
 }
 
+std::string Entry::text() const
+{
+    std::string s;
+    for (auto& t : tokens) { if (!s.empty()) s += ' '; s += t.s; }
+    return s;
+}
+
 const Entry* Dict::find(const std::string& k) const
 {
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) if (it->first == k) return &it->second;

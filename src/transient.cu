@@ -3,6 +3,7 @@
 // divergence-free (correctPhi) and relative to the mesh; then nOuterCorrectors x { UEqn, nCorrectors x pEqn,
 // turbulence (final outer corrector only unless turbOnFinalIterOnly no) }.
 #include "simple.cuh"
+#include "fvops.cuh"
 
 #include <chrono>
 #include <cmath>
@@ -19,16 +20,16 @@ void Simple::enableMotion(SlidingMesh& s, Mesh& stitched)
     sliding = &s; movingMesh = &stitched;
     faceBase.upload(s.baseFace());
     makeFaceVelocity();
-    Uf0.copyFrom(Uf); Uf00.copyFrom(Uf);
+    Uf0.copyFrom(Uf); Uf00.copyFrom(Uf); Uf000.copyFrom(Uf);
 }
 
 void Simple::initTransient()
 {
     const size_t nC = m.nC, nB = m.nB;
-    U0.alloc(3 * nC); U00.alloc(3 * nC); Ub0.alloc(3 * nB); Ub00.alloc(3 * nB);
-    for (auto* a : {&k0, &k00, &om0, &om00, &ga0, &ga00}) a->alloc(nC);
-    phi0.alloc(m.nF); phi00.alloc(m.nF); ddtFlux.alloc(m.nF);
-    phi0.copyFrom(phi); phi00.copyFrom(phi);
+    U0.alloc(3 * nC); U00.alloc(3 * nC); U000.alloc(3 * nC); Ub0.alloc(3 * nB); Ub00.alloc(3 * nB); Ub000.alloc(3 * nB);
+    for (auto* a : {&k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000}) a->alloc(nC);
+    phi0.alloc(m.nF); phi00.alloc(m.nF); phi000.alloc(m.nF); ddtFlux.alloc(m.nF);
+    phi0.copyFrom(phi); phi00.copyFrom(phi); phi000.copyFrom(phi);
     meshPhi.alloc(m.nF); meshPhi.zero();
     U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in);
     time = cfg.startTime;
@@ -36,21 +37,22 @@ void Simple::initTransient()
 
 void Simple::storeOldTimes()
 {
+    U000.copyFrom(U00); Ub000.copyFrom(Ub00); k000.copyFrom(k00); om000.copyFrom(om00); ga000.copyFrom(ga00);
     U00.copyFrom(U0); Ub00.copyFrom(Ub0); k00.copyFrom(k0); om00.copyFrom(om0); ga00.copyFrom(ga0);
     U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in);
-    if (cfg.moving) { Uf00.copyFrom(Uf0); Uf0.copyFrom(Uf); }
-    else { phi00.copyFrom(phi0); phi0.copyFrom(phi); }
+    if (cfg.moving) { Uf000.copyFrom(Uf00); Uf00.copyFrom(Uf0); Uf0.copyFrom(Uf); }
+    else { phi000.copyFrom(phi00); phi00.copyFrom(phi0); phi0.copyFrom(phi); }
 }
 
-// fvm::ddt(psi): Euler or backward (constant time step, cell volumes constant under rigid rotation)
-void Simple::ddt(Matrix& M, int nComp, const double* old, const double* oldOld)
+// fvm::ddt(psi): Euler, backward or BDF2OPT (constant time step, cell volumes constant under rigid rotation)
+void Simple::ddt(Matrix& M, int nComp, const double* old, const double* oldOld, const double* old3)
 {
     DM mm = m; double* dg = M.diag; double* src = M.source; const int nC = m.nC;
-    const double rDt = 1.0 / cfg.deltaT, c = ddtC, c0 = ddtC0, c00 = ddtC00;
+    const double rDt = 1.0 / cfg.deltaT, c = ddtC, c0 = ddtC0, c00 = ddtC00, c000 = ddtC000;
     forEach(nC, [=] __device__(long i) {
         const double rv = rDt * mm.V[i];
         dg[i] += c * rv;
-        for (int q = 0; q < nComp; ++q) src[q * nC + i] += rv * (c0 * old[q * nC + i] - c00 * oldOld[q * nC + i]);
+        for (int q = 0; q < nComp; ++q) src[q * nC + i] += rv * (c0 * old[q * nC + i] - c00 * oldOld[q * nC + i] + c000 * old3[q * nC + i]);
     });
 }
 
@@ -63,8 +65,7 @@ void Simple::makeFaceVelocity()
     forEach(nF, [=] __device__(long f) {
         double u[3], nu = 0;
         for (int d = 0; d < 3; ++d) {
-            if (f < mm.nI) { const double P = ui[d * nC + mm.own[f]], N = ui[d * nC + mm.nei[f]]; u[d] = mm.w[f] * (P - N) + N; }
-            else u[d] = ub[d * nB + f - mm.nI];
+            u[d] = faceValue(mm, f, [&](int c) { return ui[d * nC + c]; }, [&](long j) { return ub[d * nB + j]; });
             nu += mm.nf(d, f) * u[d];
         }
         const double corr = ph[f] / mm.magSf[f] - nu;
@@ -89,7 +90,7 @@ void Simple::fluxFromFaceVelocity()
 // CorrectPhi: laplacian(1, pcorr) == div(phi) (absolute flux), pcorr = 0 where p is prescribed
 void Simple::correctFlux()
 {
-    const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
+    const int nC = m.nC, nB = m.nB, nF = m.nF;
     if (pcorr.in.n != size_t(nC)) {
         pcorr.alloc(1, nC, nB);
         std::vector<int8_t> kd(nB);
@@ -111,13 +112,7 @@ void Simple::correctFlux()
         solveMatrix(Mp, pcorr, 0, cfg.solPcorr, true, "pcorr", nc > 0);
         evaluateBCs(pcorr);
     }
-    const double *pu = Mp.upper, *pi = pcorr.in, *pic = Mp.ic, *pbc = Mp.bc, *ffc = Mp.ffc; double* ph = phi;
-    forEach(nF, [=] __device__(long f) {
-        double fl;
-        if (f < nI) fl = pu[f] * pi[mm.nei[f]] - pu[f] * pi[mm.own[f]] + ffc[f];
-        else { const long j = f - nI; fl = pic[j] * pi[mm.own[f]] - pbc[j]; }
-        ph[f] -= fl;
-    });
+    subtractMatrixFlux(m, Mp, pcorr.in, phi, phi);
 }
 
 // movingWallVelocity: rotating walls get the velocity of their face centres over the step, with the normal
@@ -130,21 +125,16 @@ void Simple::movingWallVelocity(double dTheta)
             wall[pp.bstart + i] = sliding->base().zoneCell[sliding->base().owner[sliding->base().nInternalFaces + pp.bstart + i]] && U.hkind[pp.bstart + i] == BC_FIXED;
         movingWall.upload(wall);
     }
-    const double mag = std::sqrt(cfg.Omega[0] * cfg.Omega[0] + cfg.Omega[1] * cfg.Omega[1] + cfg.Omega[2] * cfg.Omega[2]);
-    const double a0 = cfg.Omega[0] / mag, a1 = cfg.Omega[1] / mag, a2 = cfg.Omega[2] / mag;
-    const double x0 = cfg.origin[0], x1 = cfg.origin[1], x2 = cfg.origin[2];
+    const double om = mag(cfg.Omega);
+    const V3 axis{cfg.Omega[0] / om, cfg.Omega[1] / om, cfg.Omega[2] / om}, origin = cfg.origin;
     const double c = std::cos(-dTheta), s = std::sin(-dTheta), rDt = 1.0 / cfg.deltaT;
     DM mm = m; double* ub = U.b; const double* mf = meshPhi; const int8_t* iw = movingWall; const int nB = m.nB;
     forEach(nB, [=] __device__(long j) {
         if (!iw[j]) return;
         const int f = mm.nI + int(j);
-        const double r0 = mm.cfc(0, f) - x0, r1 = mm.cfc(1, f) - x1, r2 = mm.cfc(2, f) - x2;
-        const double ar = a0 * r0 + a1 * r1 + a2 * r2;
-        // position at the start of the step
-        const double q0 = c * r0 + s * (a1 * r2 - a2 * r1) + (1 - c) * ar * a0;
-        const double q1 = c * r1 + s * (a2 * r0 - a0 * r2) + (1 - c) * ar * a1;
-        const double q2 = c * r2 + s * (a0 * r1 - a1 * r0) + (1 - c) * ar * a2;
-        double u[3] = {(r0 - q0) * rDt, (r1 - q1) * rDt, (r2 - q2) * rDt}, un = 0;
+        const V3 r = sub(mm.faceCentre(f), origin);
+        const V3 q = rotateAbout(r, origin, axis, c, s, true);   // position at the start of the step
+        double u[3] = {(r[0] - q[0]) * rDt, (r[1] - q[1]) * rDt, (r[2] - q[2]) * rDt}, un = 0;
         for (int d = 0; d < 3; ++d) un += mm.nf(d, f) * u[d];
         const double corr = mf[f] / mm.magSf[f] - un;
         for (int d = 0; d < 3; ++d) ub[d * nB + j] = u[d] + mm.nf(d, f) * corr;
@@ -173,14 +163,13 @@ void Simple::moveMesh()
     if (halfTurn) relabel();
     // face velocities are carried over by base-mesh face index (coupled faces are rebuilt below)
     const int oldF = m.nF;
-    std::swap(faceBase, faceBaseOld); std::swap(Uf0, UfOld); std::swap(Uf00, UfOld0);
+    std::swap(faceBase, faceBaseOld); std::swap(Uf0, UfOld); std::swap(Uf00, UfOld0); std::swap(Uf000, UfOld00);
     if (gpu) assembleOnGpu();
     else {
         const int oldB = m.nB;
         sliding->setPosition(position, *movingMesh);
         if (hm.nBFaces() != oldB) throw std::runtime_error("NCC: number of interface boundary faces changed between positions");
         CK(cudaDeviceSynchronize());
-        dmesh.wallFacesB.clear();
         dmesh.upload(hm); m = dmesh.view;
         // the linear solvers hold the face addressing: rebuild in place
         // (GAMG's agglomeration direction is a static in OpenFOAM: it survives mesh changes)
@@ -192,7 +181,7 @@ void Simple::moveMesh()
     allocMeshArrays();
     motionLap("least squares, arrays");
     const int nF = m.nF, nC = m.nC, nB = m.nB, nBase = sliding->base().nFaces;
-    phi.alloc(nF); ddtFlux.alloc(nF); Uf0.alloc(3 * size_t(nF)); Uf00.alloc(3 * size_t(nF));
+    phi.alloc(nF); ddtFlux.alloc(nF); Uf0.alloc(3 * size_t(nF)); Uf00.alloc(3 * size_t(nF)); Uf000.alloc(3 * size_t(nF));
     faceWhere.alloc(nBase);
     {
         int* where = faceWhere; const int* old = faceBaseOld;
@@ -211,7 +200,7 @@ void Simple::moveMesh()
             for (int d = 0; d < 3; ++d) {
                 double v;
                 if (src >= 0) v = o[size_t(d) * oldF + src];
-                else if (f < mm.nI) { const double P = uc[size_t(d) * nC + mm.own[f]], N = mm.sg(d, f) * uc[size_t(d) * nC + mm.nei[f]]; v = mm.w[f] * (P - N) + N; }
+                else if (f < mm.nI) v = faceLerp(mm, f, uc[size_t(d) * nC + mm.own[f]], mm.sg(d, f) * uc[size_t(d) * nC + mm.nei[f]]);
                 else v = ub[size_t(d) * nB + f - mm.nI];
                 h[size_t(d) * nF + f] = v;
             }
@@ -219,9 +208,9 @@ void Simple::moveMesh()
     };
     remap(UfOld, U0, Ub0, Uf0);
     remap(UfOld0, U00, Ub00, Uf00);
+    remap(UfOld00, U000, Ub000, Uf000);
     Uf.copyFrom(Uf0);
-    const double om = std::sqrt(cfg.Omega[0] * cfg.Omega[0] + cfg.Omega[1] * cfg.Omega[1] + cfg.Omega[2] * cfg.Omega[2]);
-    movingWallVelocity(om * cfg.deltaT);
+    movingWallVelocity(mag(cfg.Omega) * cfg.deltaT);
     updateSlipWalls();
     evaluateBCs(U); evaluateBCs(p);
     motionLap("face velocity remap");
@@ -235,30 +224,32 @@ void Simple::moveMesh()
 void Simple::computeDdtFlux()
 {
     DM mm = m; const int nC = m.nC, nB = m.nB, nF = m.nF;
-    const bool moving = cfg.moving, bdf2 = ddtC00 != 0;
+    const bool moving = cfg.moving, bdf2 = ddtC00 != 0, bdf3 = ddtC000 != 0;
     const double *u0 = U0, *u00 = U00, *b0 = Ub0, *b00 = Ub00, *p0 = phi0, *p00 = phi00, *f0 = Uf0, *f00 = Uf00;
+    const double *u000 = U000, *b000 = Ub000, *p000 = phi000, *f000 = Uf000;
     const int8_t* uk = U.kind; double* out = ddtFlux;
-    const double rDt = 1.0 / cfg.deltaT, c0 = ddtC0, c00 = ddtC00;
+    const double rDt = 1.0 / cfg.deltaT, c0 = ddtC0, c00 = ddtC00, c000 = ddtC000;
     forEach(nF, [=] __device__(long f) {
         // coefficient is zero where U is prescribed (v2512); OpenFOAM-13 (moving mesh) zeroes every
         // non-coupled boundary face
         if (f >= mm.nI && (moving || (uk[f - mm.nI] != BC_ZEROGRAD && uk[f - mm.nI] != BC_CALC))) { out[f] = 0; return; }
-        double flux0 = 0, flux00 = 0, old0 = 0, old00 = 0;
+        double flux0 = 0, flux00 = 0, flux000 = 0, old0 = 0, old00 = 0, old000 = 0;
         for (int d = 0; d < 3; ++d) {
-            double a, b = 0;
+            double a, b = 0, e = 0;
             if (f < mm.nI) {
                 const int P = mm.own[f], N = mm.nei[f];
                 const double s = mm.sg(d, f);
                 a = mm.w[f] * (u0[d * nC + P] - s * u0[d * nC + N]) + s * u0[d * nC + N];
                 if (bdf2) b = mm.w[f] * (u00[d * nC + P] - s * u00[d * nC + N]) + s * u00[d * nC + N];
-            } else { a = b0[d * nB + f - mm.nI]; if (bdf2) b = b00[d * nB + f - mm.nI]; }
-            flux0 += mm.sf(d, f) * a; flux00 += mm.sf(d, f) * b;
-            if (moving) { old0 += mm.sf(d, f) * f0[d * nF + f]; if (bdf2) old00 += mm.sf(d, f) * f00[d * nF + f]; }
+                if (bdf3) e = mm.w[f] * (u000[d * nC + P] - s * u000[d * nC + N]) + s * u000[d * nC + N];
+            } else { a = b0[d * nB + f - mm.nI]; if (bdf2) b = b00[d * nB + f - mm.nI]; if (bdf3) e = b000[d * nB + f - mm.nI]; }
+            flux0 += mm.sf(d, f) * a; flux00 += mm.sf(d, f) * b; flux000 += mm.sf(d, f) * e;
+            if (moving) { old0 += mm.sf(d, f) * f0[d * nF + f]; if (bdf2) old00 += mm.sf(d, f) * f00[d * nF + f]; if (bdf3) old000 += mm.sf(d, f) * f000[d * nF + f]; }
         }
-        if (!moving) { old0 = p0[f]; old00 = bdf2 ? p00[f] : 0.0; }
+        if (!moving) { old0 = p0[f]; old00 = bdf2 ? p00[f] : 0.0; old000 = bdf3 ? p000[f] : 0.0; }
         const double corr0 = old0 - flux0;
         const double coeff = 1.0 - fmin(fabs(corr0) / (fabs(old0) + SMALL), 1.0);
-        out[f] = coeff * rDt * (c0 * corr0 - c00 * (old00 - flux00));
+        out[f] = coeff * rDt * (c0 * corr0 - c00 * (old00 - flux00) + c000 * (old000 - flux000));
     });
     CK(cudaStreamSynchronize(curStream()));
 }
@@ -283,9 +274,11 @@ void Simple::timeStep()
     if (cfg.moving && !sliding) throw std::runtime_error("moving mesh case: call enableMotion() first");
     time += cfg.deltaT;
     storeOldTimes();
-    // backward needs two old levels: first step is Euler
-    const bool bdf2 = cfg.backward && nSteps > 0;
-    ddtC = bdf2 ? 1.5 : 1.0; ddtC0 = bdf2 ? 2.0 : 1.0; ddtC00 = bdf2 ? 0.5 : 0.0;
+    // backward needs two old levels: first step is Euler. BDF2OPT = (1-theta) BDF2 + theta BDF3 needs three: its
+    // second step is plain BDF2
+    const bool bdf2 = cfg.backward && nSteps > 0, opt = cfg.bdf2opt && nSteps > 1;
+    const double th = opt ? cfg.bdf2optTheta : 0.0;
+    ddtC = bdf2 ? 1.5 + th / 3 : 1.0; ddtC0 = bdf2 ? 2.0 + th : 1.0; ddtC00 = bdf2 ? 0.5 + th : 0.0; ddtC000 = th / 3;
     slotNames.clear();
     if (cfg.moving) {
         moveMesh();

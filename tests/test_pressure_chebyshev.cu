@@ -16,15 +16,9 @@ int main(int argc, char** argv)
     for (int arg = 2; arg < argc; ++arg) {
         DumpDir dump;
         if (!dump.open(cs + "/dump/" + argv[arg])) return 2;
-        const std::string matrix = "S.pEqn0";
-        auto d = dump.get(matrix + ".diag").v, b = dump.get(matrix + ".source").v;
-        auto up = dump.get(matrix + ".upper").v, x0 = dump.get("S.p_bc").v;
-        if (d.size() != size_t(mesh.nCells) || b.size() != d.size() || x0.size() != d.size()) return 2;
-        for (auto& patch : mesh.patches) {
-            auto ic = dump.get(matrix + ".ic." + patch.name).v, bc = dump.get(matrix + ".bc." + patch.name).v;
-            if (ic.size() != size_t(patch.size) || bc.size() != ic.size()) return 2;
-            for (int j = 0; j < patch.size; ++j) { const int c = mesh.owner[patch.start + j]; d[c] += ic[j]; b[c] += bc[j]; }
-        }
+        PressureSystem sys;
+        if (!loadPressureSystem(dump, mesh, sys)) return 2;
+        const auto &d = sys.diag, &b = sys.source, &up = sys.upper, &x0 = sys.x0;
         std::vector<double> results[2]; Perf perf[2];
         for (int variant = 0; variant < 2; ++variant) {
             OFSolvers solver(mesh);

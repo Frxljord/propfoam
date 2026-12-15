@@ -2,14 +2,13 @@
 // (primitiveMeshTools, basicFvGeometryScheme, fvPatch::delta, MRFZone::setMRFFaces, meshWave wall distance).
 #pragma once
 #include "foam_io.hpp"
+#include "vec.hpp"
 
 #include <array>
 #include <string>
 #include <vector>
 
 namespace gf {
-
-using V3 = std::array<double, 3>;
 
 enum class PatchKind { Patch, Wall };
 

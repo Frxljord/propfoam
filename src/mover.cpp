@@ -20,16 +20,11 @@
 namespace gf {
 
 namespace {
-inline V3 at(const std::vector<double>& v, int n, int i) { return {v[i], v[n + i], v[2 * n + i]}; }
 } // namespace
 
 void SlidingMesh::initMover(double degPerStep)
 {
-    const double n = 360.0 / degPerStep;
-    if (!(degPerStep > 0) || std::fabs(n - std::llround(n)) > 1e-9) throw std::runtime_error("deg/step must divide 360 degrees");
-    nPos_ = int(std::llround(n)); degPerStep_ = degPerStep;
-    symmetric_ = nPos_ % 2 == 0 && !std::getenv("GF_NO_SYMMETRY") && findSymmetry();
-    nStored_ = symmetric_ ? nPos_ / 2 : nPos_;
+    setStepAngle(degPerStep);
     if (std::fabs(std::fabs(axis_[2]) - 1) > 1e-12) throw std::runtime_error("mover: the rotation axis must be z");
     const Mesh& b = base_;
     auto m = std::make_shared<Mover>();

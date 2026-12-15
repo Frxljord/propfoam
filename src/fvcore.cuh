@@ -4,14 +4,11 @@
 #pragma once
 #include "gpu.cuh"
 #include "mesh.hpp"
+#include "solver_ctl.hpp"
 
 #include <cstdint>
 
 namespace gf {
-
-constexpr double SMALL = 1e-15;
-constexpr double VSMALL = 1e-300;
-constexpr double ROOTVSMALL = 1e-150;
 
 // ------------------------------------------------------------------ device mesh (POD view)
 struct DM {
@@ -30,6 +27,8 @@ struct DM {
     __device__ double cfc(int d, int f) const { return Cf[d * nF + f]; }
     __device__ double cc(int d, int c) const { return C[d * nC + c]; }
     __device__ double nf(int d, int f) const { return Sf[d * nF + f] / magSf[f]; }
+    __device__ V3 faceCentre(long f) const { return at(Cf, nF, f); }
+    __device__ V3 cellCentre(long c) const { return at(C, nC, c); }
     // half-domain periodicity (Periodic in mesh.hpp). Without it all of these are the plain neighbour values.
     const int8_t* cyc = nullptr;       // nF
     double rs[3] = {1, 1, 1}, rx[3] = {0, 0, 0};
@@ -43,7 +42,6 @@ struct DeviceMesh {
     DArray<int> own, nei, cfs, cf, rowStart, colIdx, nzFace, bPatch;
     DArray<int8_t> nzUp, zone, mrfFace, cyc;
     DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, cornerW;
-    std::vector<int> wallFacesB;  // boundary indices of wall faces (host)
     DM view{};
     void upload(const Mesh& m)
     {
@@ -56,7 +54,7 @@ struct DeviceMesh {
         // omegaWallFunction cornerWeights: 1/(number of omegaWallFunction faces of the cell); all walls use it here
         std::vector<int> cnt(m.nCells, 0); std::vector<double> cw(m.nBFaces(), 0.0);
         for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) ++cnt[m.owner[p.start + i]];
-        for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) { cw[p.bstart + i] = 1.0 / cnt[m.owner[p.start + i]]; wallFacesB.push_back(p.bstart + i); }
+        for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) { cw[p.bstart + i] = 1.0 / cnt[m.owner[p.start + i]]; }
         cornerW.upload(cw);
         view = DM{m.nCells, m.nInternalFaces, m.nFaces, m.nBFaces(), own, nei, cfs, cf, rowStart, colIdx, nzFace, nzUp,
                   Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, cornerW};
@@ -78,9 +76,6 @@ __host__ __device__ inline bool fixedLike(int8_t k) { return k == BC_FIXED || k 
 
 // A volume field with nComp components: internal (SoA nComp*nC) + boundary values (SoA nComp*nB)
 // + per-face BC kind, reference values (inletValue / p0, SoA) and stored valueFraction (mixed BCs).
-// gradient scheme: base 0 = Gauss linear, 1 = leastSquares; limited = cellLimited <base> 1
-struct GradSpec { int base = 0; bool limited = false; };
-
 struct Field {
     int nComp = 1;
     GradSpec gs;                      // gradient scheme of grad(<this field>)
@@ -99,6 +94,59 @@ struct FV {
 };
 inline FV view(Field& f, const DM& m) { return FV{f.nComp, m.nC, m.nB, f.in, f.b, f.ref, f.vf, f.kind}; }
 
+// ------------------------------------------------------------------ face interpolation
+// linear interpolation to internal face f: w*(P - N) + N
+__device__ inline double faceLerp(const DM& m, long f, double P, double N) { return m.w[f] * (P - N) + N; }
+// surface value of face f: cell(c) interpolated on internal faces, boundary(j) on boundary faces
+template <class Cell, class Boundary>
+__device__ inline double faceValue(const DM& m, long f, Cell cell, Boundary boundary)
+{
+    return f < m.nI ? faceLerp(m, f, cell(m.own[f]), cell(m.nei[f])) : boundary(f - m.nI);
+}
+// fvc::flux(U) = Sf & interpolate(U); u: 3*nC, ub: 3*nB. The neighbour value is turned into the owner frame.
+__device__ inline double faceFlux(const DM& m, long f, const double* u, const double* ub)
+{
+    if (f < m.nI) {
+        const int P = m.own[f], N = m.nei[f];
+        double s = 0.0;
+        for (int d = 0; d < 3; ++d) s += m.sf(d, f) * faceLerp(m, f, u[size_t(d) * m.nC + P], m.sg(d, f) * u[size_t(d) * m.nC + N]);
+        return s;
+    }
+    const long j = f - m.nI;
+    return m.sf(0, f) * ub[j] + m.sf(1, f) * ub[m.nB + j] + m.sf(2, f) * ub[2 * size_t(m.nB) + j];
+}
+
+// ------------------------------------------------------------------ faces of a cell (increasing face index)
+// f(face, cellIsOwner) for every internal face
+template <class F>
+__device__ inline void forInternalFaces(const DM& m, long c, F f)
+{
+    for (int k = m.cfs[c]; k < m.cfs[c + 1]; ++k) { const int face = m.cf[k]; if (face < m.nI) f(face, m.own[face] == c); }
+}
+// f(face, j) for every boundary face, j its boundary index
+template <class F>
+__device__ inline void forBoundaryFaces(const DM& m, long c, F f)
+{
+    for (int k = m.cfs[c]; k < m.cfs[c + 1]; ++k) { const int face = m.cf[k]; if (face >= m.nI) f(face, face - m.nI); }
+}
+// sum of the outward face values: +ssf where the cell owns the face (or boundary), -ssf where it is the
+// neighbour. component >= 0: ssf is that vector component, stored in the owner frame.
+__device__ inline double faceSum(const DM& m, long c, const double* ssf, int component = -1)
+{
+    double s = 0.0;
+    for (int k = m.cfs[c]; k < m.cfs[c + 1]; ++k) {
+        const int f = m.cf[k];
+        if (f >= m.nI || m.own[f] == c) s += ssf[f];
+        else s -= (component < 0 ? 1.0 : m.sg(component, f)) * ssf[f];
+    }
+    return s;
+}
+// gradient tensor (9 components of n values each) of element i
+__device__ inline void loadTensor(const double* g, size_t n, long i, double t[9])
+{
+    for (int q = 0; q < 9; ++q) t[q] = g[size_t(q) * n + i];
+}
+
 // pressureInletOutletVelocity: valueFraction = neg(phi)*(I - sqr(n)) ; T = I - vf
 __device__ inline void piovT(const DM& m, int f, double negPhi, double T[3][3], double diagSq[3])
 {
@@ -108,6 +156,14 @@ __device__ inline void piovT(const DM& m, int f, double negPhi, double T[3][3], 
         T[i][j] = (i == j ? 1.0 : 0.0) - vfij;
         if (i == j) diagSq[i] = sqrt(fabs(vfij));
     }
+}
+
+// pressureInletOutletVelocity::evaluate at boundary face j
+__device__ inline void piovEvaluate(const DM& m, const FV& F, long j)
+{
+    const int P = m.own[m.nI + j]; double T[3][3], dq[3]; piovT(m, m.nI + int(j), F.vf[j], T, dq);
+    const double u0 = F.I(0, P), u1 = F.I(1, P), u2 = F.I(2, P);
+    for (int c = 0; c < 3; ++c) F.b[c * F.nB + j] = 0.0 + (T[c][0] * u0 + T[c][1] * u1 + T[c][2] * u2);
 }
 
 // movingWallSlipVelocity value: n*(n & ref) + (I - nn) & U_P
@@ -131,8 +187,7 @@ __device__ inline double bcSnGrad(const DM& m, const FV& F, int c, int j)
     if (k == BC_INLETOUTLET) { const double vfj = F.vf[j]; return (1 - vfj) * 0.0 + vfj * ((F.ref[c * F.nB + j] - pif) * dcf); }
     // PIOV: (T & pif - pif)*dc  (refValue = 0, refGrad = 0)
     double T[3][3], dq[3]; piovT(m, f, F.vf[j], T, dq);
-    double tv = T[0][c] * F.I(0, P) + T[1][c] * F.I(1, P) + T[2][c] * F.I(2, P);  // symm: T_ci = T_ic
-    tv = T[c][0] * F.I(0, P) + T[c][1] * F.I(1, P) + T[c][2] * F.I(2, P);
+    const double tv = T[c][0] * F.I(0, P) + T[c][1] * F.I(1, P) + T[c][2] * F.I(2, P);
     return (0.0 + tv - pif) * dcf;
 }
 
