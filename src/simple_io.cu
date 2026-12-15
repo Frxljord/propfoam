@@ -222,11 +222,14 @@ __device__ static inline void vortexCriteria(const double* g, double& Q, double&
     lambda2 = middleEigenvalue(A);
 }
 
-// yPlus, wallShearStress, Q, lambda2 from the current solution, in derivedTmp (device numbering).
-// wallShearStress: kinematic, nuEff * (n & devTwoSymm(grad U)) on wall faces with outward unit normal n (the OpenFOAM
-// wallShearStress function object, kinematic). yPlus: y u_tau / nu with u_tau = sqrt(|wallShearStress|) and y the
-// near-wall distance. Both are zero off the walls. Q and lambda2 use grad(U) per gradSchemes, boundary values from the
-// boundary gradient.
+// yPlus, wallShearStress, Q, lambda2 from the current solution, in derivedTmp (device numbering). OpenFOAM-13 function objects:
+//  wallShearStress: -devTau on the wall patches, devTau = -nuEff (n & dev2(T(grad U)) + snGrad(U)) with the boundary
+//                   gradient of grad(U) per gradSchemes, snGrad(U) = deltaCoeffs (U_wall - U_cell); kinematic
+//  yPlus:           nutWallFunction patches: nutw.yPlus() -- nutLowRe: y sqrt(nu |snGrad U|) / nu, nutUSpalding: y uTau / nu;
+//                   other walls: y sqrt(nuEff |snGrad U|) / nu; y is the OpenFOAM-13 nearWallDist (Mesh::nearWallYOF13)
+//  Q:               1/2 (tr(g)^2 - tr(g & g)) of grad(U), boundary values from the boundary gradient
+// lambda2 (middle eigenvalue of symm(g)^2 + skew(g)^2) is not an OpenFOAM function object here. All are zero off the walls
+// (Q, lambda2 excepted).
 void Simple::computeDerived()
 {
     derivedTmp.clear();
@@ -235,25 +238,37 @@ void Simple::computeDerived()
     for (auto& d : derivedFields) if (d != "all" && d != "yPlus" && d != "wallShearStress" && d != "Q" && d != "lambda2")
         throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, Q, lambda2, all)");
     const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
+    if (cfg.mrf) mrfCorrectBoundaryVelocity();   // the wall velocity the solver sees (a no-op after a run; matters when re-posting stored fields)
     gradField(U, wk1, fTmp3);
-    const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *nwy = dmesh.nwy.p; const double nu = cfg.nu;
+    const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *ui = U.in, *ub = U.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *dcp = dmesh.dc.p, *ywall = dmesh.nwyOF13.p;
+    const int* own = dmesh.own.p; const int8_t* nk = nut.kind;
+    const double nu = cfg.nu, kap = cfg.nutKappa, E = cfg.nutE;
     if (want("wallShearStress") || want("yPlus")) {
         Field& w = derivedTmp["wallShearStress"]; w.alloc(3, nC, nB);
         Field& yp = derivedTmp["yPlus"]; yp.alloc(1, nC, nB);
         double *wb = w.b, *yb = yp.b;
         forEach(nB, [=] __device__(long j) {
-            const double y = nwy[j];
+            const double y = ywall[j];
             if (!(y > 0)) return;
+            const long f = nI + j; const int P = own[f];
             double t[9]; loadTensor(gb, nB, j, t);
-            const double tr = t[0] + t[4] + t[8], nuE = nb[j] + nu; const long f = nI + j;
+            const double tr = t[0] + t[4] + t[8], nuEff = nb[j] + nu;
             const double n[3] = {sfp[f] / msf[f], sfp[nF + f] / msf[f], sfp[2 * nF + f] / msf[f]};
-            double tau[3], mag = 0;
+            double sn[3], magSn = 0, magUp = 0;
             for (int d = 0; d < 3; ++d) {
-                double a = 0;
-                for (int e = 0; e < 3; ++e) a += n[e] * ((t[3 * e + d] + t[3 * d + e]) - (e == d ? (2.0 / 3.0) * tr : 0.0));
-                tau[d] = nuE * a; wb[d * nB + j] = tau[d]; mag += tau[d] * tau[d];
+                const double up = ub[d * nB + j] - ui[d * nC + P];
+                sn[d] = dcp[f] * up; magSn += sn[d] * sn[d]; magUp += up * up;
             }
-            yb[j] = y * sqrt(sqrt(mag)) / nu;
+            magSn = sqrt(magSn); magUp = sqrt(magUp);
+            for (int d = 0; d < 3; ++d) {
+                // n & dev2(T(gradU)) : sum_i n_i (gradU_di - 2/3 tr(gradU) delta_di) with gradU_ab = d_a U_b
+                double a = 0;
+                for (int i = 0; i < 3; ++i) a += n[i] * (t[3 * d + i] - (i == d ? (2.0 / 3.0) * tr : 0.0));
+                wb[d * nB + j] = nuEff * (a + sn[d]);
+            }
+            if (nk[j] == BC_NUTLOWRE) yb[j] = y * sqrt(nu * magSn) / nu;
+            else if (nk[j] == BC_NUTSPALDING) yb[j] = y * spaldingUTau(nb[j], nu, y, magUp, magSn, kap, E) / nu;
+            else yb[j] = y * sqrt(nuEff * magSn) / nu;
         });
         if (!want("wallShearStress")) derivedTmp.erase("wallShearStress");
         if (!want("yPlus")) derivedTmp.erase("yPlus");

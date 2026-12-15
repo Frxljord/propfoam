@@ -22,6 +22,7 @@ struct DM {
     const int* bPatch;                 // nB
     const int8_t *zone, *mrfFace;      // nC, nF
     const double *y, *yB, *nwy;        // nC, nB, nB
+    const double* nwyOF13;             // nB: nwy by the OpenFOAM-13 nearWallDist (post-processing)
     const double* cornerW;             // nB: 1/(wall faces of owner cell), wall faces only
     __device__ double sf(int d, int f) const { return Sf[d * nF + f]; }
     __device__ double cfc(int d, int f) const { return Cf[d * nF + f]; }
@@ -41,7 +42,7 @@ struct DM {
 struct DeviceMesh {
     DArray<int> own, nei, cfs, cf, rowStart, colIdx, nzFace, bPatch;
     DArray<int8_t> nzUp, zone, mrfFace, cyc;
-    DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, cornerW;
+    DArray<double> Sf, magSf, Cf, C, V, w, dc, ndc, cv, y, yB, nwy, nwyOF13, cornerW;
     DM view{};
     void upload(const Mesh& m)
     {
@@ -50,14 +51,14 @@ struct DeviceMesh {
         nzUp.upload(m.nzUpper); zone.upload(m.zoneCell); mrfFace.upload(m.mrfFace);
         Sf.upload(m.Sf); magSf.upload(m.magSf); Cf.upload(m.Cf); C.upload(m.C); V.upload(m.V);
         w.upload(m.weights); dc.upload(m.deltaCoeffs); ndc.upload(m.nonOrthDeltaCoeffs); cv.upload(m.corrVec);
-        y.upload(m.y); yB.upload(m.yB); nwy.upload(m.nearWallY);
+        y.upload(m.y); yB.upload(m.yB); nwy.upload(m.nearWallY); nwyOF13.upload(m.nearWallYOF13);
         // omegaWallFunction cornerWeights: 1/(number of omegaWallFunction faces of the cell); all walls use it here
         std::vector<int> cnt(m.nCells, 0); std::vector<double> cw(m.nBFaces(), 0.0);
         for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) ++cnt[m.owner[p.start + i]];
         for (auto& p : m.patches) if (p.kind == PatchKind::Wall) for (int i = 0; i < p.size; ++i) { cw[p.bstart + i] = 1.0 / cnt[m.owner[p.start + i]]; }
         cornerW.upload(cw);
         view = DM{m.nCells, m.nInternalFaces, m.nFaces, m.nBFaces(), own, nei, cfs, cf, rowStart, colIdx, nzFace, nzUp,
-                  Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, cornerW};
+                  Sf, magSf, Cf, C, V, w, dc, ndc, cv, bPatch, zone, mrfFace, y, yB, nwy, nwyOF13, cornerW};
         if (m.periodic.on) {
             cyc.upload(m.periodic.face); view.cyc = cyc;
             for (int d = 0; d < 3; ++d) { view.rs[d] = m.periodic.sign[d]; view.rx[d] = m.periodic.offset[d]; }
@@ -140,6 +141,25 @@ __device__ inline double faceSum(const DM& m, long c, const double* ssf, int com
         else s -= (component < 0 ? 1.0 : m.sg(component, f)) * ssf[f];
     }
     return s;
+}
+// nutUSpaldingWallFunction::calcUTau: Newton iteration for u_tau on Spalding's law at one wall face, seeded with the
+// current wall nut. y: near-wall distance, magUp: |U_cell - U_wall|, magGradU: |snGrad(U)|
+__device__ inline double spaldingUTau(double nutw, double nu, double y, double magUp, double magGradU, double kappa, double E)
+{
+    double ut = sqrt((nutw + nu) * magGradU), uTau = 0.0;
+    if (ut > ROOTVSMALL) {
+        int it = 0; double err;
+        do {
+            const double kUu = fmin(kappa * magUp / ut, 50.0), fkUu = exp(kUu) - 1 - kUu * (1 + 0.5 * kUu);
+            const double fn = -ut * y / nu + magUp / ut + 1.0 / E * (fkUu - 1.0 / 6.0 * kUu * (kUu * kUu));
+            const double df = y / nu + magUp / (ut * ut) + 1.0 / E * kUu * fkUu / ut;
+            const double un = ut + fn / df;
+            err = fabs((ut - un) / ut);
+            ut = un;
+        } while (ut > ROOTVSMALL && err > 0.01 && ++it < 10);
+        uTau = fmax(0.0, ut);
+    }
+    return uTau;
 }
 // gradient tensor (9 components of n values each) of element i
 __device__ inline void loadTensor(const double* g, size_t n, long i, double t[9])

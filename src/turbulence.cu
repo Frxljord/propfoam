@@ -86,19 +86,7 @@ void Simple::correctNutWall()
         const int f = mm.nI + int(j), P = mm.own[f];
         const double d0 = ui[P] - ub[j], d1 = ui[nC + P] - ub[nB + j], d2 = ui[2 * nC + P] - ub[2 * nB + j];
         const double magUp = sqrt(d0 * d0 + d1 * d1 + d2 * d2), magGradU = mm.dc[f] * magUp, y = mm.nwy[j];
-        double ut = sqrt((nb[j] + nu) * magGradU), uTau = 0.0;
-        if (ut > ROOTVSMALL) {
-            int it = 0; double err;
-            do {
-                const double kUu = fmin(kap * magUp / ut, 50.0), fkUu = exp(kUu) - 1 - kUu * (1 + 0.5 * kUu);
-                const double fn = -ut * y / nu + magUp / ut + 1.0 / E * (fkUu - 1.0 / 6.0 * kUu * (kUu * kUu));
-                const double df = y / nu + magUp / (ut * ut) + 1.0 / E * kUu * fkUu / ut;
-                const double un = ut + fn / df;
-                err = fabs((ut - un) / ut);
-                ut = un;
-            } while (ut > ROOTVSMALL && err > 0.01 && ++it < 10);
-            uTau = fmax(0.0, ut);
-        }
+        const double uTau = spaldingUTau(nb[j], nu, y, magUp, magGradU, kap, E);
         nb[j] = fmax(0.0, uTau * uTau / (magGradU + ROOTVSMALL) - nu);
     });
 }

@@ -437,8 +437,8 @@ void SlidingMesh::setPosition(long step, Mesh& out)
     for (int f = nI; f < nI + nBold; ++f) if (out.zoneCell[out.owner[f]]) out.mrfFace[f] = 1;
     // wall distance: that of the unrotated mesh (exact in the zone; stationary cells next to an
     // axisymmetric interface change very little)
-    out.y = b.y; out.yB = b.yB; out.nearWallY = b.nearWallY; out.hFace = b.hFace; out.wallSpan = b.wallSpan;
-    out.yB.resize(nB, 0.0); out.nearWallY.resize(nB, 0.0);
+    out.y = b.y; out.yB = b.yB; out.nearWallY = b.nearWallY; out.nearWallYOF13 = b.nearWallYOF13; out.hFace = b.hFace; out.wallSpan = b.wallSpan;
+    out.yB.resize(nB, 0.0); out.nearWallY.resize(nB, 0.0); out.nearWallYOF13.resize(nB, 0.0);
     for (int j = nBold; j < nB; ++j) out.yB[j] = b.y[out.owner[nI + j]];
 
     double side = 0, open = 0;

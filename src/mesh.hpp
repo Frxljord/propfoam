@@ -64,6 +64,7 @@ struct Mesh {
     std::vector<double> y;                       // nCells
     std::vector<double> yB;                      // boundary faces (wall: 1e-15)
     std::vector<double> nearWallY;               // boundary faces (wall patches only, else 0)
+    std::vector<double> nearWallYOF13;           // the same by the OpenFOAM-13 nearWallDist (post-processing only)
     // IDDES filter width (both invariant under rigid rotation), nCells:
     std::vector<double> hFace;                   // max |n_f & (Cf - C)| (maxDeltaxyz without deltaCoeff)
     std::vector<double> wallSpan;                // max - min of n_wall & Cf over the cell's faces (IDDESDelta)
