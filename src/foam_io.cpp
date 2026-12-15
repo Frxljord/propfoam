@@ -458,7 +458,20 @@ void writeVolField(const std::string& path, const std::string& name, const std::
         const Dict& pd = it->second.dict; bool hadValue = false;
         o << "    " << patches[p].name << "\n    {\n";
         for (auto& [k, e] : pd.entries) {
-            if (k == "value") { hadValue = true; if (it->second.type == "fixedValue") printEntry(k, e, 8); continue; }
+            if (k == "value") {
+                hadValue = true;
+                if (it->second.type == "fixedValue") {   // the values the solver holds (OpenFOAM writes them: MRF walls carry Omega x r), uniform when they are
+                    const std::vector<double>& v = patchValues[p];
+                    bool same = v.size() >= size_t(nComp);
+                    for (size_t i = size_t(nComp); same && i < v.size(); ++i) same = v[i] == v[i % size_t(nComp)];
+                    if (same) {
+                        o << "        value           uniform ";
+                        if (nComp == 1) o << v[0]; else { o << '('; for (int c = 0; c < nComp; ++c) o << v[size_t(c)] << (c + 1 < nComp ? " " : ""); o << ')'; }
+                        o << ";\n";
+                    } else { o << "        value           "; list(v); o << ";\n"; }
+                }
+                continue;
+            }
             printEntry(k, e, 8);
         }
         if (hadValue && it->second.type != "fixedValue") { o << "        value           "; list(patchValues[p]); o << ";\n"; }

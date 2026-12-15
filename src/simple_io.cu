@@ -238,7 +238,6 @@ void Simple::computeDerived()
     for (auto& d : derivedFields) if (d != "all" && d != "yPlus" && d != "wallShearStress" && d != "Q" && d != "lambda2")
         throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, Q, lambda2, all)");
     const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
-    if (cfg.mrf) mrfCorrectBoundaryVelocity();   // the wall velocity the solver sees (a no-op after a run; matters when re-posting stored fields)
     gradField(U, wk1, fTmp3);
     const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *ui = U.in, *ub = U.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *dcp = dmesh.dc.p, *ywall = dmesh.nwyOF13.p;
     const int* own = dmesh.own.p; const int8_t* nk = nut.kind;
@@ -288,6 +287,7 @@ void Simple::computeDerived()
 void Simple::write(const std::string& dir)
 {
     std::filesystem::create_directories(dir);
+    if (cfg.mrf) mrfCorrectBoundaryVelocity();   // the wall velocity the solver sees: a no-op after a run, matters when re-writing stored fields
     computeDerived();   // before relabelling: the gradient operators follow the current device numbering
     // output in the numbering of the case mesh
     const bool swap = sliding && sliding->relabelled(position);
