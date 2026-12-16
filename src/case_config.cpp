@@ -184,7 +184,8 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         c.solPFinal = finalCtl("pFinal", c.solP); c.solUFinal = finalCtl("UFinal", c.solU); c.solKFinal = finalCtl("kFinal", c.solK);
         c.solOmegaFinal = finalCtl("omegaFinal", c.solOmega); c.solGammaFinal = finalCtl("gammaIntFinal", c.solGamma);
         c.solPcorr = finalCtl("pcorr", c.solPFinal);
-        // transient: an equation without a relaxation entry is not relaxed (fvMatrix::relax())
+        // transient: an equation without a relaxation entry is not relaxed (fvMatrix::relax()), except in the final outer corrector,
+        // where the factor is then 1
         if (c.transient) c.relaxU = c.relaxK = c.relaxOmega = c.relaxGamma = 0;
         if (s.find("relaxationFactors")) {
             const Dict& rf = s.sub("relaxationFactors");

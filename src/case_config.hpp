@@ -60,7 +60,7 @@ struct CaseConfig {
     double deltaT = 0, startTime = 0, endTime = 0, writeDeltaT = 0;
     int nOuter = 1, nCorr = 1;
     bool momentumPredictor = true, turbOnFinalOnly = true, correctPhi = true;
-    double relaxPFinal = 1, relaxUFinal = 0, relaxKFinal = 0, relaxOmegaFinal = 0, relaxGammaFinal = 0;
+    double relaxPFinal = 1, relaxUFinal = 1, relaxKFinal = 1, relaxOmegaFinal = 1, relaxGammaFinal = 1;   // 1: no under-relaxation, but a diagonally dominant matrix
     SolverCtl solPFinal, solUFinal, solKFinal, solOmegaFinal, solGammaFinal, solPcorr;
     bool mrf = true;            // MRF source terms (off when the zone physically moves)
     bool moving = false;        // constant/dynamicMeshDict: solid-body rotation of `zone`, coupled by NCC

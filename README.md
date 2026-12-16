@@ -339,6 +339,7 @@ Tightly converged identical pressure systems, solved by AMGX and natively, agree
 
 - The default AMGX configuration is located relative to the executable's build directory, so the working directory does not matter.
 - CUDA and AMGX library paths are embedded at build time, so `LD_LIBRARY_PATH` is not needed. To relocate, copy the executable with its configuration and libraries, or rebuild.
+- Transient runs use relaxation factor 1 for `U`, `k`, `omega` and `gammaInt` in the final outer corrector unless the case sets `UFinal` etc. Factor 1 does not under-relax, but it makes the matrix diagonally dominant; without it `gammaInt` could diverge at large time steps. `0` switches it off.
 - Matrix and hierarchy structure are reused. Coefficients and coarse operators are refreshed once per outer iteration, and the setup is reused across unchanged-matrix non-orthogonal corrections.
 - Whole-iteration CUDA graph capture is disabled for the synchronous AMGX backend; native backends keep it.
 - FP32 AMGX is experimental (`make build/gfrun_amgx_fp32`). It was slower than FP64 in this configuration. It met normal stopping criteria in the 50-step trial, but failed two of three identical-matrix tests with `relTol` disabled and absolute tolerance 1e-7.
