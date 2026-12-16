@@ -64,7 +64,7 @@ public:  // (extended __device__ lambdas need public enclosing functions)
     const Mesh& mesh;
     LduAddr a0;
     DArray<double> Apsi, r, bPrime, rA, rD, wA, pA, scal;
-    DArray<double> chebyBound, cgQ, cgS; DArray<float> cgP;   // cg*: flexible CG around the low-precision V-cycle
+    DArray<double> chebyBound, cgQ, cgS; DArray<float> cgE, cgR, cgQ32, cgP;   // cg*: flexible CG around the low-precision V-cycle
     DArray<int> chebyFineNb; DArray<double> chebyFineCoef;   // finest-level lower-face cache (Chebyshev)
     std::unique_ptr<GamgHierarchy> H[2];
     DArray<SolveState> state;

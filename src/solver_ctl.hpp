@@ -21,6 +21,7 @@ struct SolverCtl {
     int chebyDegree = 3;              // polynomial degree per smoothing sweep
     double chebyRatio = 20;           // target interval [lambdaMax/ratio, lambdaMax]
     bool cycleCG = false;             // 32/16-bit cycle: precondition flexible conjugate gradients with it instead of iterating it
+    int cgPrecision = 64;             // with cycleCG: bits of its vectors. 32: on the correction, from an FP64 residual; needs relTol >= 1e-3 and OFSolvers::coefsFitFloat, else 64
     bool cycleGuess = false;          // with cycleCG: start from the correction made by the same solve of the previous time step (OFSolvers::guess)
     int cyclePrecision = 64;          // Chebyshev GAMG: bits of the V-cycle's matrix coefficients (64, or 32 / 16 with FP32 vectors)
     int sweepPrecision = 32;          // smoothSolver after FP32 assembly: bits of the sweeps

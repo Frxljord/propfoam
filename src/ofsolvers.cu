@@ -24,12 +24,12 @@ struct GLevel {                       // coarse level k >= 1 (OpenFOAM matrixLev
     DArray<double> d, up, rD, corr, src, bPrime, rA, Acf, chebyBound;
     DArray<int> chebyNb; DArray<double> chebyCoef;   // lower-face cache for the Chebyshev smoother (see LduView)
 };
-template<class C> struct MHier;   // mixedmg.cuh
+struct Coef8; template<class C> struct MHier;   // mixedmg.cuh
 struct GamgHierarchy {
     int nCalls = 0;                   // pairGAMGAgglomeration::agglomerate calls (each toggles forward_)
     std::vector<GLevel> L;            // L[0] unused (finest = mesh)
     DArray<double> coarsestWork;
-    std::shared_ptr<MHier<float>> m32; std::shared_ptr<MHier<__half>> m16;   // low-precision V-cycle levels, built on first use
+    std::shared_ptr<MHier<float>> m32; std::shared_ptr<MHier<__half>> m16; std::shared_ptr<MHier<Coef8>> m8;   // low-precision V-cycle levels, built on first use
 };
 
 namespace {
@@ -473,8 +473,8 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
     if (ctl.smoother == "Chebyshev" && (ctl.name != "GAMG" || ctl.chebyDegree < 1 || ctl.chebyDegree > 16 ||
         !std::isfinite(ctl.chebyRatio) || ctl.chebyRatio <= 1))
         throw std::runtime_error("Chebyshev requires symmetric GAMG, degree 1..16 and finite ratio > 1");
-    if (ctl.cyclePrecision != 64 && (ctl.smoother != "Chebyshev" || (ctl.cyclePrecision != 32 && ctl.cyclePrecision != 16)))
-        throw std::runtime_error("the V-cycle precision is 64, 32 or 16 bits, the last two with the Chebyshev smoother");
+    if (ctl.cyclePrecision != 64 && (ctl.smoother != "Chebyshev" || (ctl.cyclePrecision != 32 && ctl.cyclePrecision != 16 && ctl.cyclePrecision != 8)))
+        throw std::runtime_error("the V-cycle precision is 64, 32, 16 or 8 bits, the last three with the Chebyshev smoother");
     const LduView A = view(a0, d, up, lo, coloured);
     bool dir = false;
     if (ctl.name == "GAMG") {
@@ -484,7 +484,7 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
         if (!capturing()) {   // host build + upload, never inside a capture
             hierarchy(true, ctl); hierarchy(false, ctl);
             if (usesMixedCycle(ctl)) { prepareMixedLevels(hierarchy(true, ctl), ctl, a0); prepareMixedLevels(hierarchy(false, ctl), ctl, a0);
-                if (ctl.cycleCG) { cgQ.alloc(a0.n); cgP.alloc(a0.n); cgS.alloc(4); }
+                if (ctl.cycleCG) { cgP.alloc(a0.n); cgS.alloc(4); if (ctl.cgPrecision == 32) { cgE.alloc(a0.n); cgR.alloc(a0.n); cgQ32.alloc(a0.n); } if (ctl.cgPrecision != 32 || !coefsFitFloat || ctl.relTol < 1e-3) cgQ.alloc(a0.n); }
                 if (coefsFitFloat) { prepareFloatRows(hierarchy(true, ctl), ctl); prepareFloatRows(hierarchy(false, ctl), ctl); } }
             else if (ctl.smoother == "Chebyshev") { chebyFineNb.alloc(std::max<size_t>(a0.nF, 1)); chebyFineCoef.alloc(std::max<size_t>(a0.nF, 1)); }
         }
@@ -650,7 +650,7 @@ static void launchCoarsest(GamgHierarchy& H, const SolverCtl& ctl)
 #include "mixedmg.cuh"
 namespace gf {
 // f(hierarchy) with the low-precision levels of H for ctl.cyclePrecision
-template<class F> static void withMixed(GamgHierarchy& H, const SolverCtl& ctl, F f) { if (ctl.cyclePrecision == 16) f(*H.m16); else f(*H.m32); }
+template<class F> static void withMixed(GamgHierarchy& H, const SolverCtl& ctl, F f) { if (ctl.cyclePrecision == 8) f(*H.m8); else if (ctl.cyclePrecision == 16) f(*H.m16); else f(*H.m32); }
 template<class C> static void buildMixed(std::shared_ptr<MHier<C>>& h, const GamgHierarchy& H, const LduAddr& a0)
 {
     if (h) return;
@@ -663,7 +663,7 @@ template<class C> static void buildMixed(std::shared_ptr<MHier<C>>& h, const Gam
 }
 static void prepareMixedLevels(GamgHierarchy& H, const SolverCtl& ctl, const LduAddr& a0)
 {
-    if (ctl.cyclePrecision == 16) buildMixed(H.m16, H, a0); else buildMixed(H.m32, H, a0);
+    if (ctl.cyclePrecision == 8) buildMixed(H.m8, H, a0); else if (ctl.cyclePrecision == 16) buildMixed(H.m16, H, a0); else buildMixed(H.m32, H, a0);
 }
 
 static void prepareFloatRows(GamgHierarchy& H, const SolverCtl& ctl) { withMixed(H, ctl, [&](auto& mh) { mh.L[0].a.alloc(mh.L[0].o.n); }); }
@@ -702,6 +702,14 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
     const bool rows32 = mixed && coefsFitFloat; FloatRows R{};
     float* D = mixed && ctl.cycleCG && ctl.cycleGuess ? guess : nullptr;   // accumulates the change of psi
     if (rows32) withMixed(H_, ctl, [&](auto& mh) { auto& l0 = mh.L[0]; R = {l0.rs, l0.col, l0.off, l0.a}; });
+    // conjugate gradients on the correction in FP32: A e = r, psi += e at the end. For solves that reduce the residual by a few orders at most.
+    const bool cg32 = ctl.cgPrecision == 32 && rows32 && ctl.cycleCG && ctl.relTol >= 1e-3; const float *rowDel = nullptr, *rowD = nullptr; float *E = cgE, *r32 = cgR, *q32 = cgQ32;
+    if (cg32) withMixed(H_, ctl, [&](auto& mh) { rowDel = mh.L[0].del; rowD = mh.L[0].d; });
+    auto apply32 = [=] __device__(const float* x, long c) {   // row c of A x, as the cycle: differences, and the row sum
+        const float xc = x[c]; float t = rowDel[c] * rowD[c] * xc;
+        for (int k = R.rs[c]; k < R.rs[c + 1]; ++k) { const int q = R.off[k], j = q != INT16_MIN ? int(c) + q : R.col[k]; t += R.a[k] * (x[j] - xc); }
+        return t;
+    };
     deviceWhile([&](CondHandle h) {
     if (mixed && !reuseCoarse) withMixed(H_, ctl, [&](auto& mh) { mixedFill(mh.L[0], A, chebyBound, rows32); });   // first: the residual uses its rows
     if (!mixed) normFactor(A, b, psi, Ap, res);   // finestResidual = source - Apsi
@@ -748,7 +756,20 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
     kLoopStart<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     if (mixed && ctl.cycleCG) {
         double* s = cgS;
-        if (!D) forEach(1, [=] __device__(long) { s[3] = 0; });
+        if (cg32) {
+            if (!D) { forEach(A.n, [=] __device__(long i) { E[i] = 0; r32[i] = float(res[i]); }); forEach(1, [=] __device__(long) { s[3] = 0; }); }
+            else {
+                float* P = cgP;
+                devSum<2>(A.n, [=] __device__(long i, double* a) { const float q = apply32(D, i); q32[i] = q; a[0] += double(D[i]) * q; a[1] += D[i] * res[i]; }, s + 1);
+                devSum<1>(A.n, [=] __device__(long i, double* a) {
+                    const float al = s[1] != 0 ? float(s[2] / s[1]) : 0.0f, ri = float(res[i] - double(al) * q32[i]);
+                    P[i] = D[i]; E[i] = al * D[i]; r32[i] = ri; a[0] += fabsf(ri);
+                }, sc);
+                forEach(1, [=] __device__(long) { s[3] = s[1] != 0; });
+                kLoopGuess<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
+            }
+        }
+        else if (!D) forEach(1, [=] __device__(long) { s[3] = 0; });
         else {   // the earlier correction, scaled to minimise the energy norm of the error, is the first search direction
             float* P = cgP; double* Q = cgQ;
             devSum<2>(A.n, [=] __device__(long i, double* a) {
@@ -765,6 +786,19 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
     }
     }, [&](CondHandle h) {
         // ---- V-cycle (nPreSweeps 0)
+        if (cg32) {   // as below
+            const float* z = nullptr; withMixed(H_, ctl, [&](auto& mh) { mixedCycle(A, H_, mh, chebyBound.p, ctl, (const float*)r32, nullptr, sc); z = mh.L[0].x; });
+            float* P = cgP; double* s = cgS;
+            devSum<1>(A.n, [=] __device__(long i, double* a) { if (s[3] != 0) a[0] += double(z[i] * q32[i]); }, s);
+            forEach(A.n, [=] __device__(long i) { P[i] = s[3] != 0 && s[1] != 0 ? z[i] - float(s[0] / s[1]) * P[i] : z[i]; });
+            devSum<2>(A.n, [=] __device__(long i, double* a) { const float q = apply32(P, i); q32[i] = q; a[0] += double(P[i] * q); a[1] += double(P[i] * r32[i]); }, s + 1);
+            devSum<1>(A.n, [=] __device__(long i, double* a) {
+                const float al = s[1] != 0 ? float(s[2] / s[1]) : 0.0f, ri = r32[i] - al * q32[i]; E[i] += al * P[i]; r32[i] = ri; a[0] += double(fabsf(ri));
+            }, sc);
+            forEach(1, [=] __device__(long) { s[3] = 1; });
+            kLoopStep<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
+            return;
+        }
         if (mixed && ctl.cycleCG) {
             // flexible CG: z = cycle(r); p = z - (z.q_old)/(p_old.q_old) p; q = A p; psi += (p.r)/(p.q) p. Ap follows psi.
             const float* z = nullptr; withMixed(H_, ctl, [&](auto& mh) { mixedCycle(A, H_, mh, chebyBound.p, ctl, res, nullptr, sc); z = mh.L[0].x; });
@@ -808,6 +842,8 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
             const double ri = b[i] - ax; if (mixed) Ap[i] = ax; res[i] = ri; a[0] += fabs(ri); }, sc);
         kLoopStep<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     });
+    // res and Ap follow psi for a following solve with this matrix
+    if (cg32) forEach(A.n, [=] __device__(long i) { psi[i] += double(E[i]); Ap[i] = b[i] - double(r32[i]); if (D) D[i] = E[i]; });
 }
 
 } // namespace gf

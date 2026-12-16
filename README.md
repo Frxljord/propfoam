@@ -79,7 +79,7 @@ Momentum and turbulence use the native FP64 implementations, except with [`-fast
 | `--p-backend native` | The case's own solver dictionary |
 
 - `--amgx-config PATH` replaces the bundled [`configs/amgx_pressure_fp64.json`](configs/amgx_pressure_fp64.json).
-- `--p-precision 64|32|16` sets the precision of the matrix coefficients in the Chebyshev V-cycle (default 64). With 32 or 16 the V-cycle's vectors are FP32. The V-cycle only computes a correction: the pressure, its residual and the convergence test stay FP64.
+- `--p-precision 64|32|16|8` sets the precision of the matrix coefficients in the Chebyshev V-cycle (default 64). With 32, 16 or 8 the V-cycle's vectors are FP32. 8 bits are a 4-bit exponent and a 4-bit mantissa (3% accuracy), meant for use inside conjugate gradients (`pressureCG on`). The V-cycle only computes a correction: the pressure, its residual and the convergence test stay FP64.
 - AMGX options and native smoother controls cannot be mixed. `--p-smoother Chebyshev` selects the native backend.
 - The case's pressure tolerances, maximum iterations, boundary contributions and previous pressure initial guess are preserved.
 - Every AMGX solution is measured against the true FP64 OpenFOAM residual and original `normFactor`. By default a missed criterion prints one warning and the run continues; `--strict-pressure` makes it an error. Non-finite residuals are always an error.
@@ -99,7 +99,8 @@ The precision of each step and the solver choices that go with it are read from 
 | `momentumAssembly`, `pressureAssembly`, `turbulenceAssembly` | 64, 32 |
 | `momentumSweeps`, `turbulenceSweeps` (Gauss-Seidel) | 64, 32 |
 | `pressureMatrix` (for the solver's residual) | 64, 32 |
-| `pressureVcycle` | 64, 32, 16 |
+| `pressureVcycle` | 64, 32, 16, 8 |
+| `pressureCGVectors` | 64, 32 |
 | `pressureCG`, `pressureGuess`, `pressureCoarseSweeps`, `pressureSolver`, `sweeps` | Solver choices, explained in the file |
 
 `steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. Moving meshes and IDDES always use FP64 assembly, and moving meshes keep AMGX.
@@ -112,7 +113,7 @@ Run time, 2,668,414 cells, RTX PRO 4500 Blackwell, otherwise idle GPU, median of
 | --- | ---: | ---: |
 | `gfrun -fp64` (AMGX) | 210 ms | 327 ms |
 | `gfrun -fp64 --coloured --p-backend chebyshev` | 140 ms | 348 ms |
-| `-fastest` | 42 ms | 107 ms |
+| `-fastest` | 40 ms | 84 ms |
 
 Steady: 3 pressure solves per iteration. Transient: Euler, time step 1e-6 s, 1 outer corrector, 2 pressure correctors, 1 non-orthogonal corrector.
 

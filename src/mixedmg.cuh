@@ -1,5 +1,5 @@
 // mixedmg.cuh: low-precision V-cycle for the Chebyshev-smoothed GAMG (included by ofsolvers.cu only).
-// The cycle solves A e = r for a correction e with FP32 vectors and arithmetic and FP32 or FP16 matrix coefficients;
+// The cycle solves A e = r for a correction e with FP32 vectors and arithmetic and FP32, FP16 or 8-bit matrix coefficients;
 // the residual, the solution and the coarse-matrix assembly stay FP64, so the attainable accuracy is unchanged.
 // Rows are scaled by the diagonal, which puts every coefficient in [-1, 0], and applied in difference form
 //   (D^-1 A x)_c = sum_k o_k (x_j - x_c) + del_c x_c,   o_k = a_k/d_c,  del_c = (row sum)/d_c (formed in FP64)
@@ -13,14 +13,27 @@ namespace gf {
 
 __device__ inline float loadCoef(float v) { return v; }
 __device__ inline float loadCoef(__half v) { return __half2float(v); }
+// 8 bits for a coefficient in [-1, 0]: 4 bits of exponent and 4 of mantissa, 2^-16 to 0.97 within 3%, and zero
+struct Coef8 { uint8_t q; };
+__device__ inline float loadCoef(Coef8 v) { return v.q ? -__uint_as_float((111u << 23) + (uint32_t(v.q) << 19)) : 0.0f; }
+__device__ inline void storeCoef(double v, Coef8& c)
+{
+    const float a = fminf(fmaxf(float(-v), 0.0f), 0.96875f);
+    const int q = int(__float_as_uint(a) + (1u << 18)) - int(111u << 23);   // rounded to 4 bits of mantissa; the carry goes into the exponent
+    c.q = q < (1 << 19) ? uint8_t(0) : uint8_t(min(q >> 19, 255));
+}
 __device__ inline void storeCoef(double v, float& c) { c = float(v); }
 __device__ inline void storeCoef(double v, __half& c) { c = __double2half(v); }
 
-template<class C> struct MView { int n; const int *rs, *col; const int16_t* off; const C* o; const float *del, *d; const double* bound; };
+// row sums of the smoother: as precise as the coefficients need
+template<class C> struct RowSum { using type = __half; };
+template<> struct RowSum<float> { using type = float; };
+// rs[c] = rowBase[c / 32] + rowOff[c]
+template<class C> struct MView { const int* rowBase; const uint16_t* rowOff; const typename RowSum<C>::type* delS; int n; const int *rs, *col; const int16_t* off; const C* o; const float *del, *d; const double* bound; };
 template<class C> struct MLevel {
     DArray<int> rs, col; DArray<int16_t> off; DArray<C> o; DArray<float> a;   // a: the unscaled off-diagonals, where they are exact in FP32 (OFSolvers::coefsFitFloat)
-    DArray<float> del, d, b, x, w; int n = 0;
-    MView<C> view(const double* bound) const { return {n, rs, col, off, o, del, d, bound}; }
+    DArray<float> del, d, b, x, w; DArray<int> rowBase; DArray<uint16_t> rowOff; DArray<typename RowSum<C>::type> delS; int n = 0;
+    MView<C> view(const double* bound) const { return {rowBase, rowOff, delS, n, rs, col, off, o, del, d, bound}; }
 };
 constexpr int DENSE_MAX = 192;
 // levels 0 (mesh) .. K-1. The first one with at most DENSE_MAX cells (number Kd) is solved with its dense inverse and the cycle ends there;
@@ -48,12 +61,21 @@ template<int T, class C>
 __global__ void kMixedCheby(MView<C> A, ChebyWeights W, float* x, float* work, const float* b)
 {
     cg::grid_group grid = cg::this_grid();
-    const long gid = long(blockIdx.x) * blockDim.x + threadIdx.x, stride = long(gridDim.x) * blockDim.x, total = long(A.n) * T;
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x, total = A.n * T;   // 32-bit: fewer registers, more blocks at a time
     for (int s = 0; s < W.n; ++s) {
         const float* src = (s & 1) ? work : x; float* dst = (s & 1) ? x : work;
         const float wgt = float(W.w[s] / A.bound[0]);
-        for (long base = 0; base < total; base += stride) {
-            const long g = base + gid; const bool active = g < total; const long c = active ? g / T : 0; const int lane = int(g % T);
+        if constexpr (T == 1) {
+            for (int c = gid; c < total; c += stride) {
+                const float xc = src[c]; float r = b[c] - loadCoef(A.delS[c]) * xc;
+                for (int k = A.rowBase[c >> 5] + A.rowOff[c], e = A.rowBase[(c + 1) >> 5] + A.rowOff[c + 1]; k < e; ++k) {
+                    const int q = A.off[k], j = q != INT16_MIN ? c + q : A.col[k];
+                    r -= loadCoef(A.o[k]) * (src[j] - xc);
+                }
+                dst[c] = xc + wgt * r;
+            }
+        } else for (int base = 0; base < total; base += stride) {
+            const int g = base + gid; const bool active = g < total; const int c = active ? g / T : 0, lane = g % T;
             const float off = mixedOffDiag<T>(A, src, c, lane, active);
             if (active && lane == 0) dst[c] = src[c] + wgt * (b[c] - A.del[c] * src[c] - off);
         }
@@ -61,7 +83,7 @@ __global__ void kMixedCheby(MView<C> A, ChebyWeights W, float* x, float* work, c
     }
 }
 template<class C>
-void mixedSmooth(const MView<C>& A, float* x, float* work, const float* b, int degree, double ratio, int nSweeps)
+void mixedSmooth(const MView<C>& A, float* x, float* work, const float* b, int degree, double ratio, int nSweeps, bool toX = true)   // toX: copy the result to x if it ends in work
 {
     const int total = nSweeps * degree;
     for (int s0 = 0; s0 < total; s0 += ChebyWeights::MAX) {   // MAX is even: the iterate is back in x after each full chunk
@@ -75,7 +97,7 @@ void mixedSmooth(const MView<C>& A, float* x, float* work, const float* b, int d
             void* args[] = {&a, &W, &x, &work, &b};
             CK(cudaLaunchCooperativeKernel((void*)kMixedCheby<T, C>, dim3(nb), dim3(TPB), args, 0, curStream()));
         });
-        if (W.n & 1) CK(cudaMemcpyAsync(x, work, size_t(A.n) * sizeof(float), cudaMemcpyDeviceToDevice, curStream()));
+        if ((W.n & 1) && toX) CK(cudaMemcpyAsync(x, work, size_t(A.n) * sizeof(float), cudaMemcpyDeviceToDevice, curStream()));
     }
 }
 template<class C> void mixedPattern(MLevel<C>& m, const LduAddr& a)
@@ -85,6 +107,9 @@ template<class C> void mixedPattern(MLevel<C>& m, const LduAddr& a)
     for (auto* v : {&m.del, &m.d, &m.b, &m.x, &m.w}) v->alloc(n);
     const int *lo = a.loStart, *own = a.ownStart, *lf = a.loFace, *l = a.l, *u = a.u; int *rs = m.rs, *col = m.col; int16_t* off = m.off;
     forEach(n + 1, [=] __device__(long c) { rs[c] = lo[c] + own[c]; });
+    m.rowBase.alloc((n >> 5) + 1); m.rowOff.alloc(n + 1); m.delS.alloc(n); int* rb = m.rowBase; uint16_t* ro = m.rowOff;
+    forEach((n >> 5) + 1, [=] __device__(long i) { rb[i] = rs[i << 5]; });
+    forEach(n + 1, [=] __device__(long c) { ro[c] = uint16_t(rs[c] - rs[(c >> 5) << 5]); });
     forEach(n, [=] __device__(long c) {
         int q = lo[c] + own[c];
         auto put = [&](int j) { const long dl = long(j) - c; col[q] = j; off[q] = dl > INT16_MIN && dl <= INT16_MAX ? int16_t(dl) : int16_t(INT16_MIN); ++q; };
@@ -94,14 +119,14 @@ template<class C> void mixedPattern(MLevel<C>& m, const LduAddr& a)
 }
 // coefficients of a level and, as kChebyBounds, the Gershgorin bound of its Jacobi-preconditioned operator
 template<class C>
-__global__ void kMixedFill(LduView A, C* o, float* af, float* del, float* d, double* partial)
+__global__ void kMixedFill(LduView A, C* o, float* af, float* del, typename RowSum<C>::type* delS, float* d, double* partial)
 {
     double mx = 1.0;
     for (long c = long(blockIdx.x) * TPB + threadIdx.x; c < A.n; c += long(gridDim.x) * TPB) {
         const double di = A.d[c], iv = 1.0 / di; double s = di, g = fabs(di); int q = A.loStart[c] + A.ownStart[c];
         for (int k = A.loStart[c]; k < A.loStart[c + 1]; ++k) { const double a = A.lo[A.loFace[k]]; s += a; g += fabs(a); if (af) af[q] = float(a); storeCoef(a * iv, o[q++]); }
         for (int f = A.ownStart[c]; f < A.ownStart[c + 1]; ++f) { const double a = A.up[f]; s += a; g += fabs(a); if (af) af[q] = float(a); storeCoef(a * iv, o[q++]); }
-        del[c] = float(s * iv); d[c] = float(di);
+        del[c] = float(s * iv); storeCoef(s * iv, delS[c]); d[c] = float(di);
         g = g / fabs(di); mx = fmax(mx, isfinite(g) && di != 0 ? g : CUDART_INF);
     }
     const double m = blockMax(mx);
@@ -110,7 +135,7 @@ __global__ void kMixedFill(LduView A, C* o, float* af, float* del, float* d, dou
 template<class C> void mixedFill(MLevel<C>& m, const LduView& A, double* bound, bool exactFloat)
 {
     const int nb = std::min(RED_BLOCKS, std::max(1, nblk(A.n))); double* partial = SB().part;
-    kMixedFill<C><<<nb, TPB, 0, curStream()>>>(A, m.o.p, exactFloat ? m.a.p : nullptr, m.del.p, m.d.p, partial);
+    kMixedFill<C><<<nb, TPB, 0, curStream()>>>(A, m.o.p, exactFloat ? m.a.p : nullptr, m.del.p, m.delS.p, m.d.p, partial);
     kChebyBoundMax<<<1, TPB, 0, curStream()>>>(nb, partial, bound);
     CK(cudaGetLastError());
 }
@@ -153,7 +178,7 @@ inline __global__ void kDenseInverse(LduView A, float* inv)
 inline void denseInverse(const LduView& A, float* d, float* inv)
 {
     const double* ad = A.d; forEach(A.n, [=] __device__(long i) { d[i] = float(ad[i]); });
-    kDenseInverse<<<1, TPB, 0, curStream()>>>(A, inv); CK(cudaGetLastError());
+    kDenseInverse<<<1, 1024, 0, curStream()>>>(A, inv); CK(cudaGetLastError());
 }
 
 // as gamgScale: x = sf x + (b - sf D^-1 A x), sf = (x . D b)/(x . A x)
@@ -170,8 +195,8 @@ template<class C> void mixedScale(const MView<C>& A, float* x, float* w, const f
 }
 
 // one V-cycle for A e = res, psi += e (psi nullptr: e is left in the solution of level 0)
-template<class C>
-void mixedCycle(const LduView& A, GamgHierarchy& H, MHier<C>& mh, const double* fineBound, const SolverCtl& ctl, const double* res, double* psi, double* sc)
+template<class C, class X>
+void mixedCycle(const LduView& A, GamgHierarchy& H, MHier<C>& mh, const double* fineBound, const SolverCtl& ctl, const X* res, double* psi, double* sc)
 {
     auto &L = H.L; auto& M = mh.L; const int K = mh.Kd; const bool dense = K < int(L.size()) - 1;
     auto mv = [&](int k) { return M[k].view(k ? (const double*)L[k].chebyBound.p : fineBound); };
@@ -191,12 +216,14 @@ void mixedCycle(const LduView& A, GamgHierarchy& H, MHier<C>& mh, const double* 
         forEach(n, [=] __device__(long i) { float s = 0; for (int j = 0; j < n; ++j) s += inv[i * n + j] * b[j]; x[i] = s; });
     } else launchCoarsest(H, ctl);
     for (int k = K - 1; k >= 0; --k) {
-        const int* mp = L[k + 1].map; float* x = M[k].x;
+        const bool scale = k < K - 1 && !ctl.cycleCG;   // conjugate gradients find the step length themselves
+        const int sweeps = k ? std::min(ctl.nPostSweeps + ctl.postSweepsLevelMultiplier * (k - 1), ctl.maxPostSweeps) : ctl.nFinestSweeps, steps = sweeps * ctl.chebyDegree;
+        const bool odd = !scale && (steps & 1) && steps <= ChebyWeights::MAX;   // start in the work array, so that the result is in x without a copy
+        const int* mp = L[k + 1].map; float *x = odd ? M[k].w : M[k].x, *w = odd ? M[k].x : M[k].w;
         if (k + 1 == K && !dense) { const double* cc = L[K].corr; forEach(M[k].n, [=] __device__(long i) { x[i] = float(cc[mp[i]]); }); }
         else { const float* cc = M[k + 1].x; forEach(M[k].n, [=] __device__(long i) { x[i] = cc[mp[i]]; }); }
-        if (k < K - 1) mixedScale(mv(k), x, M[k].w.p, M[k].b.p, sc);
-        const int sweeps = k ? std::min(ctl.nPostSweeps + ctl.postSweepsLevelMultiplier * (k - 1), ctl.maxPostSweeps) : ctl.nFinestSweeps;
-        mixedSmooth(mv(k), x, M[k].w.p, M[k].b.p, ctl.chebyDegree, ctl.chebyRatio, sweeps);
+        if (scale) mixedScale(mv(k), x, M[k].w.p, M[k].b.p, sc);
+        mixedSmooth(mv(k), x, w, M[k].b.p, ctl.chebyDegree, ctl.chebyRatio, sweeps, !odd);
     }
     const float* e = M[0].x; if (psi) forEach(A.n, [=] __device__(long i) { psi[i] += double(e[i]); });
 }

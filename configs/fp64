@@ -8,6 +8,7 @@ pressureAssembly    64;
 pressureMatrix      64;
 pressureVcycle      64;
 pressureCG          off;
+pressureCGVectors   64;
 pressureGuess       off;
 pressureCoarseSweeps case;
 

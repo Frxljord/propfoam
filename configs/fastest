@@ -9,8 +9,9 @@ sweeps              coloured;     // coloured | ordered (OpenFOAM's cell order) 
 // Pressure equation
 pressureAssembly    32;           // 64 | 32: gradients, non-orthogonal corrections and the coefficients of the matrix
 pressureMatrix      32;           // 64 | 32: coefficients stored for the solver's residual. 32 needs pressureAssembly 32, which makes it exact
-pressureVcycle      16;           // 64 | 32 | 16: matrix coefficients in the Chebyshev V-cycle (vectors: 64, 32, 32)
-pressureCG          off;          // on | off: V-cycle as preconditioner of conjugate gradients. Needs pressureVcycle 32 or 16
+pressureVcycle      16;           // 64 | 32 | 16 | 8: matrix coefficients in the Chebyshev V-cycle (vectors: 64, 32, 32, 32). 8: 4 bits of exponent, 4 of mantissa
+pressureCG          off;          // on | off: V-cycle as preconditioner of conjugate gradients. Needs pressureVcycle 32, 16 or 8
+pressureCGVectors   32;           // 64 | 32: vectors of the conjugate gradients, which then work on the correction. 32 needs pressureMatrix 32
 pressureGuess       off;          // on | off: transient runs start each pressure solve from the correction that the same solve made in the
                                   //   previous step, scaled to fit. The convergence target does not change. Needs pressureCG on
 pressureCoarseSweeps case;        // case | 1 to 4: upper limit for the smoothing sweeps on coarse levels (fvSolution: maxPostSweeps)
@@ -28,6 +29,7 @@ transient
 {
     pressureCG      on;           // long pressure solves: fewer cycles
     pressureGuess   on;
+    pressureVcycle  8;            // enough for a preconditioner
     pressureCoarseSweeps 2;       // enough inside conjugate gradients; on its own the V-cycle then needs up to twice the cycles
 }
 
