@@ -52,9 +52,9 @@ def run(a, name, combo):
             for d in ["0", "constant", "system", a.start]:
                 (case / d).symlink_to(a.case.resolve() / d)
             (t / "settings").write_text(settings(*combo))
-            out = t / "out"
+            out = case / "gf"
             cmd = [str(a.binary.resolve()), str(case), "--start", a.start, "--iters", str(a.iters), "--fixed-iters",
-                   "--forces-every", "1", "--out", str(out), "--settings", str(t / "settings"), "--acoustic-freq", "20000", "--no-acoustic-vtk"]
+                   "--forces-every", "1", "--settings", str(t / "settings"), "--acoustic-freq", "20000", "--no-acoustic-vtk"]
             for e in ELEVATIONS:
                 r = math.radians(e)
                 cmd += ["--observer", f"{RADIUS * math.cos(r):.9f}", "0", f"{RADIUS * math.sin(r):.9f}"]

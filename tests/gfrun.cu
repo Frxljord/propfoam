@@ -1,15 +1,15 @@
 // gfrun: run GPU CFD with FP64 AMGX pressure by default.
-// usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--fields-dir DIR] [--post yPlus,wallShearStress,Q,lambda2|all|none] [--timing] [--quiet] [--coloured]
+// usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--post yPlus,wallShearStress,Q,lambda2|all|none] [--timing] [--quiet] [--coloured]
 //        [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]   (rotating cases)
 //        [--mover precompute|online|background]   mesh positions: all at startup (default), or computed on the
 //        GPU each step, blocking or one step ahead of the solver
 //        [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]
-// Optional --probe-cell ID writes per-iteration cell values to OUT/probe.csv.
+// Optional --probe-cell ID writes per-iteration cell values to CASE/gf/probe.csv.
 // --p-backend amgx|exact|chebyshev; --amgx-config CONFIG overrides the bundled config.
-// Writes CASE/gf/{log.csv,forces.csv} and, at the end, OpenFOAM fields in CASE/<time> (OUT/<time> with --out; see --write, --fields-dir).
+// Writes CASE/gf/{log.csv,forces.csv} and, at the end, OpenFOAM fields in CASE/<time>.
 // --fields-dir DIR puts the time directories in DIR/<time> (transient: every write time and the end; steady: the final iteration)
-// instead of OUT, with links to the case's constant/ and system/ so that DIR opens in ParaView and can be restarted.
-// In-situ Farassat 1A (src/acoustics.cuh), writes OUT/acoustics.csv:
+// instead, with links to the case's constant/ and system/ so that DIR opens in ParaView and can be restarted.
+// In-situ Farassat 1A (src/acoustics.cuh), writes CASE/gf/acoustics.csv:
 //   --acoustic-freq HZ --observer X Y Z [--observer ...] [--acoustic-patch NAME ...] [--sound-speed C]
 //   [--acoustic-revs N (steady MRF)] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]
 #include "../src/simple.cuh"
@@ -21,10 +21,10 @@
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--write DIR] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
-    std::string cs, start = "0", writeDir, outDir, fieldsDir;
+    std::string cs, start = "0", fieldsDir;
     std::vector<std::string> derived;   // --post
     bool postGiven = false;
     int iters = -1, forceEvery = 10, probeCell = -1;
@@ -66,14 +66,12 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--acoustic-revs") o.acoustic.revolutions = std::stod(value());
         else if (a == "--start") o.start = value();
         else if (a == "--iters") o.iters = std::stoi(value());
-        else if (a == "--write") o.writeDir = value();
         else if (a == "--fields-dir") o.fieldsDir = value();
         else if (a == "--post") { o.postGiven = true; std::stringstream ss(value()); std::string n; while (std::getline(ss, n, ',')) if (!n.empty() && n != "none") o.derived.push_back(n); }
         else if (a == "--timing") o.timing = true;
         else if (a == "--strict-pressure") o.strictP = true;
         else if (a == "--coloured") o.coloured = true;
         else if (a == "--quiet") o.quiet = true;
-        else if (a == "--out") o.outDir = value();
         else if (a == "--forces-every") o.forceEvery = std::stoi(value());
         else if (a == "--p-smoother") o.pSmoother = value();
         else if (a == "--cheby-degree") o.chebyDegree = std::stoi(value());
@@ -87,6 +85,7 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--of13-image") o.nccImage = value();
         else if (a == "--p-backend") o.pBackend = value();
         else if (a == "--amgx-config") o.amgxConfig = value();
+        else if (a == "--out" || a == "--write") throw UsageError(a + " was removed: logs and forces go to CASE/gf; use --fields-dir DIR for the time directories");
     }
     if (o.mover != "precompute" && o.mover != "online" && o.mover != "background") throw UsageError("unknown --mover: " + o.mover);
     return o;
@@ -296,14 +295,6 @@ static void prepareFieldsDir(const std::string& dir, const std::string& cs)
     std::ofstream(dir + "/case.foam", std::ios::app);
 }
 
-// --write .../fields: the directory is named after the time instead, as ParaView finds time steps by directory name
-static std::string writeTarget(const std::string& dir, const std::string& time)
-{
-    std::filesystem::path p(dir);
-    if (!p.has_filename()) p = p.parent_path();   // trailing slash
-    return p.filename() == "fields" ? (p.parent_path() / time).string() : dir;
-}
-
 static int run(int argc, char** argv)
 {
     RunOptions o = parseOptions(argc, argv);
@@ -349,9 +340,9 @@ static int run(int argc, char** argv)
     std::printf("gfrun: %d cells, %d faces | setup (read, geometry, wall distance, upload) %.2f s\n", hm.nCells, hm.nFaces, secondsSince(T0));
     printSolvers(cfg, amgxBackend);
 
-    const std::string outDir = o.outDir.empty() ? cs + "/gf" : o.outDir;  // use --out for concurrent runs (profiling) so logs are not clobbered
+    const std::string outDir = cs + "/gf";
     std::filesystem::create_directories(outDir);
-    const std::string timesDir = !o.fieldsDir.empty() ? o.fieldsDir : !o.writeDir.empty() ? writeTarget(o.writeDir, ".") : outDir;   // holds the time directories
+    const std::string timesDir = o.fieldsDir.empty() ? outDir : o.fieldsDir;   // holds the time directories
     RunLog log(outDir, cfg.transient);
     double nextWrite = tStart + cfg.writeDeltaT;
     Probe probe;
@@ -428,17 +419,12 @@ static int run(int argc, char** argv)
                     "xyz"[d], 2 * L.F(d), 2 * L.M(d));
     }
     if (o.timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
-    std::vector<std::string> finalDirs;
     char finalName[64];
     if (cfg.transient) std::snprintf(finalName, sizeof finalName, "%.10g", S.time);
     else std::snprintf(finalName, sizeof finalName, "%d", S.iter);
-    if (!o.writeDir.empty()) finalDirs.push_back(writeTarget(o.writeDir, finalName));
-    if (!o.fieldsDir.empty()) finalDirs.push_back(o.fieldsDir + "/" + finalName);
-    if (finalDirs.empty()) finalDirs.push_back((o.outDir.empty() ? cs : o.outDir) + "/" + finalName);   // --out keeps concurrent runs apart
-    for (const auto& dir : finalDirs) {
-        if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
-        S.write(dir); std::printf("fields written to %s\n", dir.c_str());
-    }
+    const std::string finalDir = (o.fieldsDir.empty() ? cs : o.fieldsDir) + "/" + finalName;
+    if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
+    S.write(finalDir); std::printf("fields written to %s\n", finalDir.c_str());
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }
 #ifdef GF_AMGX
     if (amgx) std::printf("AMGX: %d setups %.6f s | %d solves %.6f s (including vector copies) | %d stale-hierarchy retries\n", amgx->setups, amgx->setupSeconds, amgx->solves, amgx->solveSeconds, amgx->retries);
