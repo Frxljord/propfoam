@@ -213,7 +213,7 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             for (auto& t : f.at("patches").tokens) if (t.kind == Token::WORD || t.kind == Token::STRING) c.forcePatches.push_back(t.s);
             if (f.find("rhoInf")) c.rhoInf = f.scalar("rhoInf");
             if (f.find("CofR")) c.CofR = f.vec("CofR");
-            if (f.find("dragDir")) c.dragDir = f.vec("dragDir");
+            if (f.find("dragDir")) { c.dragDir = f.vec("dragDir"); c.hasDragDir = true; }
         }
         c.endIter = int(d.scalarOr("endTime", 2000)); c.writeInterval = int(d.scalarOr("writeInterval", 1000));
         if (c.transient) {

@@ -255,9 +255,10 @@ __device__ static inline void vortexCriteria(const double* g, double& Q, double&
 //  yPlus:           nutWallFunction patches: nutw.yPlus() -- nutLowRe: y sqrt(nu |snGrad U|) / nu, nutUSpalding: y uTau / nu;
 //                   other walls: y sqrt(nuEff |snGrad U|) / nu; y is the nearWallDist (Mesh::nearWallY)
 //  skinFrictionSign: +1 where the friction on the wall (-wallShearStress) points along the surface towards the trailing edge, -1 against
-//                   it (reversed flow), 0 off the walls. The trailing edge is the wall face centre furthest along the forceCoeffs
-//                   dragDir; the local direction is (xTE - xFace) projected onto the surface tangent plane. With skinDir set
-//                   (gfrun --skin-dir X Y Z) the local direction is that vector projected onto the tangent plane instead
+//                   it (reversed flow), 0 off the walls. The direction towards the trailing edge, projected onto the surface tangent
+//                   plane, is the first of: skinDir (gfrun --skin-dir X Y Z); against the blade motion, -Omega x (xFace - origin),
+//                   in a rotating case (MRF or moving mesh); xTE - xFace, xTE the wall face centre furthest along the forceCoeffs
+//                   dragDir. With none of the three the field is not written
 //  Q:               1/2 (tr(g)^2 - tr(g & g)) of grad(U), boundary values from the boundary gradient
 // lambda2 (middle eigenvalue of symm(g)^2 + skew(g)^2) is not an OpenFOAM function object here. All are zero off the walls
 // (Q, lambda2 excepted).
@@ -277,11 +278,17 @@ void Simple::computeDerived()
         Field& w = derivedTmp["wallShearStress"]; w.alloc(3, nC, nB);
         Field& yp = derivedTmp["yPlus"]; yp.alloc(1, nC, nB);
         double *wb = w.b, *yb = yp.b;
-        const bool wantSign = want("skinFrictionSign");
+        const std::array<double, 3> Om = cfg.Omega, org = cfg.origin;
+        const bool rotating = Om[0] != 0 || Om[1] != 0 || Om[2] != 0;
+        bool wantSign = want("skinFrictionSign");
+        if (wantSign && !hasSkinDir && !rotating && !cfg.hasDragDir) {
+            std::fprintf(stderr, "WARNING: skinFrictionSign not written: the trailing edge direction is unknown (no rotation and no forceCoeffs dragDir); pass --skin-dir X Y Z\n");
+            wantSign = false;
+        }
         Field& sg = derivedTmp["skinFrictionSign"]; sg.alloc(1, nC, nB);
         double *sb = sg.b; const double* cfp = dmesh.Cf.p;
         double xTE[3] = {0, 0, 0};
-        if (wantSign && !hasSkinDir) {   // trailing edge: the wall face centre furthest along the flow direction
+        if (wantSign && !hasSkinDir && !rotating) {   // trailing edge: the wall face centre furthest along the flow direction
             const auto cf = dmesh.Cf.download(); const auto yw = dmesh.nwy.download();
             const auto& dd = cfg.dragDir; double best = -1e300;
             for (int j = 0; j < nB; ++j) {
@@ -291,7 +298,9 @@ void Simple::computeDerived()
             }
         }
         const double te0 = xTE[0], te1 = xTE[1], te2 = xTE[2];
-        const bool useDir = hasSkinDir; const double sd0 = skinDir[0], sd1 = skinDir[1], sd2 = skinDir[2];
+        const bool useDir = hasSkinDir, useRot = !hasSkinDir && rotating;
+        const double sd0 = skinDir[0], sd1 = skinDir[1], sd2 = skinDir[2];
+        const double w0 = Om[0], w1 = Om[1], w2 = Om[2], o0 = org[0], o1 = org[1], o2 = org[2];
         forEach(nB, [=] __device__(long j) {
             const double y = ywall[j];
             if (!(y > 0)) return;
@@ -314,6 +323,10 @@ void Simple::computeDerived()
             if (wantSign) {
                 double dv[3] = {te0 - cfp[f], te1 - cfp[nF + f], te2 - cfp[2 * nF + f]};
                 if (useDir) { dv[0] = sd0; dv[1] = sd1; dv[2] = sd2; }
+                else if (useRot) {
+                    const double r0 = cfp[f] - o0, r1 = cfp[nF + f] - o1, r2 = cfp[2 * nF + f] - o2;
+                    dv[0] = w2 * r1 - w1 * r2; dv[1] = w0 * r2 - w2 * r0; dv[2] = w1 * r0 - w0 * r1;
+                }
                 const double dn = dv[0] * n[0] + dv[1] * n[1] + dv[2] * n[2];
                 double tw = 0, tl = 0;
                 for (int d = 0; d < 3; ++d) { dv[d] -= dn * n[d]; tl += dv[d] * dv[d]; tw += wb[d * nB + j] * dv[d]; }

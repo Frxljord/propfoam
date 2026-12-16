@@ -34,7 +34,7 @@ struct RunOptions {
     std::string cs, start = "0", fieldsDir;
     std::vector<std::string> derived;   // --post
     bool postGiven = false;
-    std::array<double, 3> skinDir{0, 0, 0}; bool skinDirGiven = false;   // --skin-dir: direction "towards the trailing edge" for skinFrictionSign
+    std::array<double, 3> skinDir{0, 0, 0}; bool skinDirGiven = false;   // --skin-dir: direction "towards the trailing edge" for skinFrictionSign (default: against the rotation, else from dragDir)
     int iters = -1, forceEvery = 10, probeCell = -1;
     bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
     int coarseSweeps = 0; bool pressureCG = false, pressureGuess = false; int pPrecision = 0, sweepsU = 64, sweepsTurb = 64; AssemblyPrecision assembly;   // from the settings file; --p-precision (0: not given)

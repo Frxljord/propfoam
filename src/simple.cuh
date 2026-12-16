@@ -90,7 +90,7 @@ public:
     void write(const std::string& dir);
     // post-processing fields written next to the solution: any of yPlus, wallShearStress, skinFrictionSign, Q, lambda2 (or "all")
     std::vector<std::string> derivedFields;
-    std::array<double, 3> skinDir{0, 0, 0}; bool hasSkinDir = false;   // skinFrictionSign: global direction towards the TE (else the TE point from dragDir)
+    std::array<double, 3> skinDir{0, 0, 0}; bool hasSkinDir = false;   // skinFrictionSign: global direction towards the TE (else against the rotation, else the TE point from dragDir)
     std::map<std::string, Field> derivedTmp;   // computed by computeDerived(), written and cleared by write()
     void computeDerived();
 
