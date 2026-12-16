@@ -37,6 +37,13 @@ $(NATIVE_TESTS): build/%: tests/%.cu build/libgf.a
 	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
 
 AMGX ?= $(CURDIR)/third_party/AMGX
+# builds the AMGX submodule. Needs CMake 3.24 or newer; set CMAKE=... if it is not on the PATH
+CMAKE ?= cmake
+JOBS ?= $(shell nproc)
+amgx:
+	$(CMAKE) -S $(AMGX) -B $(AMGX)/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_NO_MPI=True -DCMAKE_DISABLE_FIND_PACKAGE_MPI=True -DCUDAToolkit_ROOT=$(CUDA) -DCMAKE_CUDA_COMPILER=$(NVCC) -DCMAKE_CUDA_ARCHITECTURES=native
+	$(CMAKE) --build $(AMGX)/build --target amgxsh -j $(JOBS)
+.PHONY: amgx
 # Link CUDA dependencies directly: AMGX's build can contain an empty RUNPATH.
 AMGX_LINK = $(LDCUDA) -L$(AMGX)/build -Xlinker -rpath=$(AMGX)/build -Xlinker --disable-new-dtags -lamgxsh -Xlinker --no-as-needed -lcublas -lcusparse -lcusolver
 # the flow solver and its variants; DEFS selects the variant
@@ -53,5 +60,3 @@ $(GFRUN_AMGX): src/amgx_pressure.cuh tests/cli.hpp
 $(GFRUN_AMGX) build/bench_amgx build/bench_amgx_fp32: build/libgf.a Makefile
 	$(NVCC) $(NVFLAGS) $(DEFS) -I$(AMGX)/include $(filter tests/%.cu,$^) build/libgf.a -o $@ $(AMGX_LINK)
 
-build/test_amgx_cheby4: tests/test_amgx_cheby4.cpp Makefile
-	$(CXX) $(CXXFLAGS) -Wno-deprecated-enum-enum-conversion -I$(AMGX)/include $< -o $@ $(AMGX_LINK)

@@ -26,17 +26,19 @@
 
 ### 1. Dependencies
 
-These are not included in the repository.
-
-- **CUDA toolkit.** The Makefile looks in `/usr/local/cuda`; override with `make CUDA=/path`.
-- **AMGX** in `third_party/AMGX`, built as `third_party/AMGX/build/libamgxsh.so`. Building it requires CMake, the CUDA toolkit and the CUDA BLAS/solver libraries.
+- **CUDA toolkit**, including the BLAS/solver libraries. The Makefile looks in `/usr/local/cuda`; override with `make CUDA=/path`.
+- **CMake** 3.24 or newer, to build AMGX. Override with `make CMAKE=/path/to/cmake`.
+- **AMGX** is a submodule in `third_party/AMGX`, pinned to the commit propfoam is tested with:
 
   ```bash
-  git clone https://github.com/NVIDIA/AMGX third_party/AMGX
-  git -C third_party/AMGX checkout 91a8413ef267b1c32aff4014c02820e1c5897ac2
+  git submodule update --init
   ```
 
 ### 2. Build
+
+```bash
+make amgx
+```
 
 ```bash
 make build/gfrun
@@ -334,3 +336,7 @@ Tightly converged identical pressure systems, solved by AMGX and natively, agree
 - Matrix and hierarchy structure are reused. Coefficients and coarse operators are refreshed once per outer iteration, and the setup is reused across unchanged-matrix non-orthogonal corrections.
 - Whole-iteration CUDA graph capture is disabled for the synchronous AMGX backend; native backends keep it.
 - FP32 AMGX is experimental (`make build/gfrun_amgx_fp32`). It was slower than FP64 in this configuration. It met normal stopping criteria in the 50-step trial, but failed two of three identical-matrix tests with `relTol` disabled and absolute tolerance 1e-7.
+
+## License
+
+propfoam is licensed under the [GNU General Public License v3.0 or later](LICENSE). AMGX, included as a submodule, is licensed by NVIDIA under BSD-3-Clause.
