@@ -1,0 +1,18 @@
+// Settings of gfrun -fp64: every computation in FP64, which is also what gfrun does without any of these options.
+// The entries are explained in configs/fastest.
+
+pressureSolver      default;
+sweeps              ordered;
+
+pressureAssembly    64;
+pressureMatrix      64;
+pressureVcycle      64;
+pressureCG          off;
+pressureGuess       off;
+pressureCoarseSweeps case;
+
+momentumAssembly    64;
+momentumSweeps      64;
+
+turbulenceAssembly  64;
+turbulenceSweeps    64;

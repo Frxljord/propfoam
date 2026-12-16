@@ -1,0 +1,35 @@
+// Settings of gfrun -fastest. Copy this file, change it, and run it with: gfrun CASE --settings FILE
+// Options given on the command line win over the file. Precisions are in bits.
+
+pressureSolver      auto;         // auto | default | amgx | exact | chebyshev
+                                  //   auto: chebyshev, except that gfrun keeps AMGX for a moving mesh (mesh motion then stays on the GPU)
+                                  //   default: the program's own default (gfrun: amgx, gfrun_exact: exact)
+sweeps              coloured;     // coloured | ordered (OpenFOAM's cell order) Gauss-Seidel and DIC sweeps
+
+// Pressure equation
+pressureAssembly    32;           // 64 | 32: gradients, non-orthogonal corrections and the coefficients of the matrix
+pressureMatrix      32;           // 64 | 32: coefficients stored for the solver's residual. 32 needs pressureAssembly 32, which makes it exact
+pressureVcycle      16;           // 64 | 32 | 16: matrix coefficients in the Chebyshev V-cycle (vectors: 64, 32, 32)
+pressureCG          off;          // on | off: V-cycle as preconditioner of conjugate gradients. Needs pressureVcycle 32 or 16
+pressureGuess       off;          // on | off: transient runs start each pressure solve from the correction that the same solve made in the
+                                  //   previous step, scaled to fit. The convergence target does not change. Needs pressureCG on
+pressureCoarseSweeps case;        // case | 1 to 4: upper limit for the smoothing sweeps on coarse levels (fvSolution: maxPostSweeps)
+
+// Momentum equation
+momentumAssembly    32;           // 64 | 32: gradients, explicit fluxes and off-diagonal coefficients
+momentumSweeps      32;           // 64 | 32: Gauss-Seidel sweeps on the correction. 32 needs momentumAssembly 32
+
+// k, omega and gammaInt equations
+turbulenceAssembly  32;           // 64 | 32
+turbulenceSweeps    32;           // 64 | 32. 32 needs turbulenceAssembly 32
+
+// A block replaces the entries above for one kind of run. Blocks: steady, transient, moving (read after transient)
+transient
+{
+    pressureCG      on;           // long pressure solves: fewer cycles
+    pressureGuess   on;
+    pressureCoarseSweeps 2;       // enough inside conjugate gradients; on its own the V-cycle then needs up to twice the cycles
+}
+
+// Always FP64: fields, fluxes, matrix diagonals, right-hand sides, and the residual each solve starts from.
+// Moving meshes and IDDES have FP64 assembly only: the *Assembly, *Matrix and *Sweeps entries are ignored there.

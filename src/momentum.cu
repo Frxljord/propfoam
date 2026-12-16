@@ -291,6 +291,16 @@ void Simple::updateTotalPressure()
 }
 
 // laplacian(rAU, p) == div(phiHbyA) with its non-orthogonal correctors, then phi = phiHbyA - pEqn.flux()
+// the change of p in the same solve of the previous time step
+float* Simple::pressureGuess(const SolverCtl& ctl)
+{
+    if (!cfg.transient || !ctl.cycleGuess) return nullptr;
+    const size_t i = nPSolves++;
+    if (pGuess.size() <= i) pGuess.resize(i + 1);
+    if (pGuess[i].n == 0) { pGuess[i].alloc(m.nC); pGuess[i].zero(); }
+    return pGuess[i];
+}
+
 void Simple::solvePressureEquation(const double* rq, int corr, int nCorr)
 {
     DM mm = m; const int nC = m.nC, nF = m.nF;
@@ -319,7 +329,10 @@ void Simple::solvePressureEquation(const double* rq, int corr, int nCorr)
         // fixed throughout this loop. Reuse matrix-dependent factors;
         // GAMG still advances its alternating agglomeration direction.
         const bool finalP = cfg.transient && finalOuter && corr == nCorr - 1 && nc == cfg.nNonOrth;
-        solveMatrix(Mp, p, 0, finalP ? cfg.solPFinal : cfg.solP, true, "p", nc > 0 && !finalP);
+        const SolverCtl& ctl = finalP ? cfg.solPFinal : cfg.solP;
+        ofs.guess = pressureGuess(ctl);
+        solveMatrix(Mp, p, 0, ctl, true, "p", nc > 0 && !finalP);
+        ofs.guess = nullptr;
         evaluateBCs(p);
         stage(("S.p" + std::to_string(nc)).c_str());
     }

@@ -5,6 +5,8 @@
 //        GPU each step, blocking or one step ahead of the solver
 //        [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]
 // Optional --probe-cell ID writes per-iteration cell values to CASE/gf/probe.csv.
+// -fastest, -fp64: the precision of each step and the solver choices of configs/fastest or configs/fp64; --settings FILE: those of FILE.
+// --p-precision 64|32|16: matrix coefficients of the Chebyshev V-cycle (src/mixedmg.cuh).
 // --p-backend amgx|exact|chebyshev; --amgx-config CONFIG overrides the bundled config.
 // Writes CASE/gf/{log.csv,forces.csv} and, at the end, OpenFOAM fields in CASE/<time>.
 // --fields-dir DIR puts the time directories in DIR/<time> (transient: every write time and the end; steady: the final iteration)
@@ -17,11 +19,12 @@
 #include "cli.hpp"
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <sstream>
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--p-backend amgx|exact|chebyshev] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
     std::string cs, start = "0", fieldsDir;
@@ -29,6 +32,8 @@ struct RunOptions {
     bool postGiven = false;
     int iters = -1, forceEvery = 10, probeCell = -1;
     bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
+    int coarseSweeps = 0; bool pressureCG = false, pressureGuess = false; int pPrecision = 0, sweepsU = 64, sweepsTurb = 64; AssemblyPrecision assembly;   // from the settings file; --p-precision (0: not given)
+    std::string settings;   // -fastest, -fp64 or --settings FILE: path of the settings file
     std::string pBackend, amgxConfig, pSmoother;
     int chebyDegree = -1; double chebyRatio = -1;
     double degPerStep = 0;
@@ -71,6 +76,14 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--timing") o.timing = true;
         else if (a == "--strict-pressure") o.strictP = true;
         else if (a == "--coloured") o.coloured = true;
+        else if (a == "-fastest" || a == "--fastest" || a == "-fp64" || a == "--fp64" || a == "--settings") {
+            if (!o.settings.empty()) throw UsageError("give only one of -fastest, -fp64 and --settings");
+            o.settings = a == "--settings" ? value() : (repoRoot() / "configs" / a.substr(a.find_first_not_of('-'))).string();
+        }
+        else if (a == "--p-precision") {
+            o.pPrecision = std::stoi(value());
+            if (o.pPrecision != 64 && o.pPrecision != 32 && o.pPrecision != 16) throw UsageError("--p-precision is 64, 32 or 16");
+        }
         else if (a == "--quiet") o.quiet = true;
         else if (a == "--forces-every") o.forceEvery = std::stoi(value());
         else if (a == "--p-smoother") o.pSmoother = value();
@@ -89,6 +102,59 @@ static RunOptions parseOptions(int argc, char** argv)
     }
     if (o.mover != "precompute" && o.mover != "online" && o.mover != "background") throw UsageError("unknown --mover: " + o.mover);
     return o;
+}
+
+// The settings file of -fastest, -fp64 or --settings (entries: configs/fastest). Options given explicitly win.
+static void applySettings(RunOptions& o, const CaseConfig& cfg)
+{
+    if (o.settings.empty()) return;
+    if (!std::filesystem::is_regular_file(o.settings)) throw UsageError("settings file not found: " + o.settings);
+    std::map<std::string, std::string> e{{"pressureSolver", "default"}, {"sweeps", "ordered"}, {"pressureAssembly", "64"}, {"pressureMatrix", "64"}, {"pressureVcycle", "64"}, {"pressureCG", "off"}, {"pressureGuess", "off"}, {"pressureCoarseSweeps", "case"},
+                                         {"momentumAssembly", "64"}, {"momentumSweeps", "64"}, {"turbulenceAssembly", "64"}, {"turbulenceSweeps", "64"}};
+    const Dict file = parsePlainDictFile(o.settings);
+    auto read = [&](const Dict& d, bool top) {
+        for (const auto& [key, entry] : d.entries) {
+            if (entry.isDict()) {
+                if (!top || (key != "steady" && key != "transient" && key != "moving")) throw UsageError(o.settings + ": unknown block " + key);
+            } else if (auto it = e.find(key); it != e.end()) it->second = entry.text();
+            else throw UsageError(o.settings + ": unknown entry " + key);
+        }
+    };
+    read(file, true);
+    for (const auto& [block, applies] : {std::pair<std::string, bool>{"steady", !cfg.transient}, {"transient", cfg.transient}, {"moving", cfg.moving}})
+        for (const auto& [key, entry] : file.entries) if (key == block && entry.isDict() && applies) read(*entry.dict, false);
+    auto choice = [&](const std::string& key, const std::vector<std::string>& allowed) {
+        const std::string& v = e.at(key); std::string all;
+        for (const auto& a : allowed) { if (v == a) return v; all += " " + a; }
+        throw UsageError(o.settings + ": " + key + " is one of" + all + ", not " + v);
+    };
+    auto bits = [&](const std::string& key) { return std::stoi(choice(key, {"64", "32"})); };
+    auto needs = [&](bool ok, const std::string& what) { if (!ok) throw UsageError(o.settings + ": " + what); };
+    AssemblyPrecision& a = o.assembly;
+    a.momentum = bits("momentumAssembly"); a.pressure = bits("pressureAssembly"); a.pressureMatrix = bits("pressureMatrix"); a.turbulence = bits("turbulenceAssembly");
+    o.sweepsU = bits("momentumSweeps"); o.sweepsTurb = bits("turbulenceSweeps");
+    const int vcycle = std::stoi(choice("pressureVcycle", {"64", "32", "16"}));
+    o.pressureCG = choice("pressureCG", {"on", "off"}) == "on"; if (e.at("pressureCoarseSweeps") != "case") o.coarseSweeps = std::stoi(choice("pressureCoarseSweeps", {"1", "2", "3", "4"}));
+    o.pressureGuess = choice("pressureGuess", {"on", "off"}) == "on";
+    const bool coloured = choice("sweeps", {"coloured", "ordered"}) == "coloured";
+    needs(a.pressureMatrix == 64 || a.pressure == 32, "pressureMatrix 32 needs pressureAssembly 32");
+    needs(o.sweepsU == 64 || a.momentum == 32, "momentumSweeps 32 needs momentumAssembly 32");
+    needs(o.sweepsTurb == 64 || a.turbulence == 32, "turbulenceSweeps 32 needs turbulenceAssembly 32");
+    needs((o.sweepsU == 64 && o.sweepsTurb == 64) || coloured || o.coloured, "FP32 sweeps need sweeps coloured");
+    needs(!o.pressureCG || vcycle != 64, "pressureCG on needs pressureVcycle 32 or 16");
+    needs(!o.pressureGuess || o.pressureCG, "pressureGuess on needs pressureCG on");
+    o.coloured |= coloured;
+    const std::string solver = choice("pressureSolver", {"auto", "default", "amgx", "exact", "chebyshev"});
+    if (o.pBackend.empty() && o.amgxConfig.empty() && o.pSmoother.empty()) {
+#ifdef GF_DEFAULT_AMGX
+        if (solver == "auto" && !cfg.moving) o.pBackend = "chebyshev";   // a moving mesh: the native GAMG would keep the mesh motion on the CPU
+#else
+        if (solver == "auto") o.pBackend = "chebyshev";
+#endif
+        if (solver != "auto" && solver != "default") o.pBackend = solver;
+    }
+    if (o.pBackend == "chebyshev" || o.pSmoother == "Chebyshev") { if (!o.pPrecision) o.pPrecision = vcycle; }   // the V-cycle entries are for Chebyshev
+    else { o.pressureCG = false; o.coarseSweeps = 0; }
 }
 
 // the pressure backend and what it implies for the smoother and the AMGX configuration
@@ -116,6 +182,7 @@ static void resolvePressureBackend(RunOptions& o)
         if (o.chebyDegree == -1) o.chebyDegree = 3;
         if (o.chebyRatio == -1) o.chebyRatio = 10;
     }
+    if (o.pPrecision && o.pPrecision != 64 && o.pSmoother != "Chebyshev") throw UsageError("--p-precision 32|16 requires --p-backend chebyshev");
     if (backend == "amgx") {
         if (o.amgxConfig.empty()) o.amgxConfig = defaultAmgxConfig();
 #ifndef GF_AMGX
@@ -174,12 +241,16 @@ static void applyPressureOptions(const RunOptions& o, CaseConfig& cfg)
     if (cfg.transient) { pressureCtls.push_back(&cfg.solPFinal); pressureCtls.push_back(&cfg.solPcorr); }
     for (SolverCtl* c : pressureCtls) {
         // Chebyshev is a GAMG smoother: other solver entries (e.g. PCG for pcorr) take p's GAMG settings
+        if (!o.settings.empty() && o.pSmoother == "Chebyshev" && cfg.solP.name != "GAMG") cfg.solP.name = "GAMG";   // e.g. PCG: GAMG defaults, the case's tolerances
         if (o.pSmoother == "Chebyshev" && c->name != "GAMG" && cfg.solP.name == "GAMG") {
             SolverCtl g = cfg.solP; g.tol = c->tol; g.relTol = c->relTol; g.maxIter = c->maxIter; g.minIter = c->minIter; *c = g;
         }
         if (!o.pSmoother.empty()) c->smoother = o.pSmoother;
         if (o.chebyDegree != -1) c->chebyDegree = o.chebyDegree;
         if (o.chebyRatio != -1) c->chebyRatio = o.chebyRatio;
+        if (o.pPrecision) c->cyclePrecision = o.pPrecision;
+        if (o.coarseSweeps) c->maxPostSweeps = std::min(c->maxPostSweeps, o.coarseSweeps);
+        c->cycleCG = o.pressureCG && c->cyclePrecision != 64; c->cycleGuess = c->cycleCG && o.pressureGuess;
     }
 }
 
@@ -192,7 +263,7 @@ static void printSolvers(const CaseConfig& cfg, bool amgx)
         if (cfg.transient) std::printf("pressure solvers p / pFinal / pcorr: %s+%s / %s+%s / %s+%s\n", cfg.solP.name.c_str(), cfg.solP.smoother.c_str(),
                                        cfg.solPFinal.name.c_str(), cfg.solPFinal.smoother.c_str(), cfg.solPcorr.name.c_str(), cfg.solPcorr.smoother.c_str());
         std::printf("pressure smoother: %s", cfg.solP.smoother.c_str());
-        if (cfg.solP.smoother == "Chebyshev") std::printf(" (degree %d, spectral ratio %g)", cfg.solP.chebyDegree, cfg.solP.chebyRatio);
+        if (cfg.solP.smoother == "Chebyshev") std::printf(" (degree %d, spectral ratio %g, %d-bit V-cycle)", cfg.solP.chebyDegree, cfg.solP.chebyRatio, cfg.solP.cyclePrecision);
     }
     std::printf("\n");
 }
@@ -266,7 +337,7 @@ static bool residualsFinite(Simple& S)
 {
     for (auto& [name, solves] : S.perf.all) for (auto& s : solves)
         if (!std::isfinite(s.init) || !std::isfinite(s.fin)) {
-            std::fprintf(stderr, "non-finite %s residual at iteration %d\n", name.c_str(), S.iter); return false;
+            std::fprintf(stderr, "non-finite %s residual at iteration %d: initial %g, final %g after %d iterations\n", name.c_str(), S.iter, s.init, s.fin, s.iters); return false;
         }
     return true;
 }
@@ -298,10 +369,11 @@ static void prepareFieldsDir(const std::string& dir, const std::string& cs)
 static int run(int argc, char** argv)
 {
     RunOptions o = parseOptions(argc, argv);
-    resolvePressureBackend(o);
     const std::string& cs = o.cs;
     const auto T0 = std::chrono::steady_clock::now();
     CaseConfig cfg = readCaseConfig(cs);
+    applySettings(o, cfg);
+    resolvePressureBackend(o);
     if (!o.fieldsDir.empty()) prepareFieldsDir(o.fieldsDir, cs);   // before the solve: an unusable directory fails here
     if (!o.forcePatches.empty()) cfg.forcePatches = o.forcePatches;
     Mesh hm; hm.read(cs, cfg.zone);
@@ -311,6 +383,8 @@ static int run(int argc, char** argv)
     if (!cfg.moving && o.degPerStep != 0) throw UsageError("--deg-per-step needs a rotating case (constant/dynamicMeshDict)");
     const long startPosition = cfg.moving ? setUpRotation(o, tStart, cfg, hm, sliding) : 0;
     cfg.startTime = tStart;
+    for (SolverCtl* c : {&cfg.solU, &cfg.solUFinal}) c->sweepPrecision = o.sweepsU;
+    for (SolverCtl* c : {&cfg.solK, &cfg.solKFinal, &cfg.solOmega, &cfg.solOmegaFinal, &cfg.solGamma, &cfg.solGammaFinal}) c->sweepPrecision = o.sweepsTurb;
     applyPressureOptions(o, cfg);
     const int iters = o.iters >= 0 ? o.iters : cfg.transient ? int(std::llround((cfg.endTime - tStart) / cfg.deltaT)) : cfg.endIter - std::stoi(o.start);
     Simple S(hm, cs, o.start, cfg);
@@ -329,6 +403,7 @@ static int run(int argc, char** argv)
     }
 #endif
     S.ofs.coloured = o.coloured;
+    const bool assembly32 = o.assembly.any32() && S.enableFast(o.assembly);
     if (cfg.moving) {
         S.moverMode = o.mover == "online" ? Simple::MoverMode::Online : o.mover == "background" ? Simple::MoverMode::Background : Simple::MoverMode::Precompute;
         if (!S.gpuMotionPossible() && o.mover != "precompute") throw UsageError("--mover " + o.mover + " needs GPU mesh motion (--p-backend amgx)");
@@ -339,9 +414,15 @@ static int run(int argc, char** argv)
     CK(cudaDeviceSynchronize());
     std::printf("gfrun: %d cells, %d faces | setup (read, geometry, wall distance, upload) %.2f s\n", hm.nCells, hm.nFaces, secondsSince(T0));
     printSolvers(cfg, amgxBackend);
+    if (!o.settings.empty()) {
+        const AssemblyPrecision a = assembly32 ? o.assembly : AssemblyPrecision{};
+        std::printf("settings %s: %s sweeps | assembly: momentum %d, pressure %d, turbulence %d bits%s | pressure: matrix %d, V-cycle %d bits%s\n", o.settings.c_str(), o.coloured ? "coloured" : "ordered",
+                    a.momentum, a.pressure, a.turbulence, o.assembly.any32() && !assembly32 ? " (moving meshes and IDDES: FP64 only)" : "", a.pressureMatrix, o.pPrecision ? o.pPrecision : 64, cfg.solP.cycleGuess ? ", CG from the previous step's correction" : cfg.solP.cycleCG ? ", CG" : "");
+    }
 
     const std::string outDir = cs + "/gf";
     std::filesystem::create_directories(outDir);
+    std::ofstream(cs + "/case.foam", std::ios::app);   // empty marker that opens the case in ParaView
     const std::string timesDir = o.fieldsDir.empty() ? outDir : o.fieldsDir;   // holds the time directories
     RunLog log(outDir, cfg.transient);
     double nextWrite = tStart + cfg.writeDeltaT;

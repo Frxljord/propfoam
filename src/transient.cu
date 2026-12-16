@@ -263,7 +263,10 @@ void Simple::courant()
         for (int q = mm.cfs[c]; q < mm.cfs[c + 1]; ++q) a += fabs(ph[mm.cf[q]]);
         s[c] = 0.5 * a / mm.V[c];
     });
-    const auto h = bTmp.download();
+    // maxima of chunks on the GPU, so that only those are downloaded
+    constexpr int CH = 1024; const int n = m.nC, nc = (n + CH - 1) / CH; double* mx = dTmp;
+    forEach(nc, [=] __device__(long q) { double v = 0; for (long c = q * CH; c < n && c < (q + 1) * CH; ++c) v = fmax(v, s[c]); mx[q] = v; });
+    std::vector<double> h(nc); CK(cudaMemcpyAsync(h.data(), mx, nc * sizeof(double), cudaMemcpyDeviceToHost, curStream())); CK(cudaStreamSynchronize(curStream()));
     courantMax = 0;
     for (double v : h) courantMax = std::max(courantMax, v);
     courantMax *= cfg.deltaT;
@@ -273,7 +276,7 @@ void Simple::timeStep()
 {
     if (cfg.moving && !sliding) throw std::runtime_error("moving mesh case: call enableMotion() first");
     time += cfg.deltaT;
-    storeOldTimes();
+    storeOldTimes(); nPSolves = 0;
     // backward needs two old levels: first step is Euler. BDF2OPT = (1-theta) BDF2 + theta BDF3 needs three: its
     // second step is plain BDF2
     const bool bdf2 = cfg.backward && nSteps > 0, opt = cfg.bdf2opt && nSteps > 1;
@@ -292,8 +295,8 @@ void Simple::timeStep()
         finalOuter = o == cfg.nOuter - 1;
         pPrevIn.copyFrom(p.in); pPrevB.copyFrom(p.b);
         stage("S.start");
-        momentumAndPressure();
-        if (finalOuter || !cfg.turbOnFinalOnly) turbulence();
+        if (fast) fastMomentumAndPressure(); else momentumAndPressure();
+        if (finalOuter || !cfg.turbOnFinalOnly) { if (fast) fastTurbulence(); else turbulence(); }
         stage("S.end");
     }
     courant();

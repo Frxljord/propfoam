@@ -54,7 +54,7 @@ public:  // (extended __device__ lambdas need public enclosing functions)
     bool agglomerate(const SolverCtl& ctl);   // agglomeration direction of this GAMG solve; advances forward_
     void smoothSolver(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st);
     void pcg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st);
-    void gamg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool dir, bool reuseMatrix, bool reuseCoarse);
+    void gamg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool dir, bool reuseMatrix, bool reuseCoarse, bool warm);
     void smooth(const LduAddr& a, const LduView& A, const std::string& smoother, double* rD, double* psi, const double* b,
                 double* bPrime, double* rA, int nSweeps, bool rDready,
                 const double* chebyBound = nullptr, int chebyDegree = 3, double chebyRatio = 20);
@@ -64,14 +64,17 @@ public:  // (extended __device__ lambdas need public enclosing functions)
     const Mesh& mesh;
     LduAddr a0;
     DArray<double> Apsi, r, bPrime, rA, rD, wA, pA, scal;
-    DArray<double> chebyBound;
+    DArray<double> chebyBound, cgQ, cgS; DArray<float> cgP;   // cg*: flexible CG around the low-precision V-cycle
     DArray<int> chebyFineNb; DArray<double> chebyFineCoef;   // finest-level lower-face cache (Chebyshev)
     std::unique_ptr<GamgHierarchy> H[2];
     DArray<SolveState> state;
-    using SolveKey = std::tuple<const SolverCtl*, const double*, const double*, const double*, const double*, double*, SolveState*, bool, bool, bool, bool>;
+    using SolveKey = std::tuple<const SolverCtl*, const double*, const double*, const double*, const double*, double*, SolveState*, bool, bool, bool, bool, bool, bool, float*>;
     GraphCache<SolveKey> solveGraphs;
     bool gamgForward = true;          // pairGAMGAgglomeration::forward_ (static in OpenFOAM, toggles every pass)
     bool gamgCachedBuilt = false; bool gamgCachedDir = true;
+    bool psiKept = false;            // set by the caller: psi is unchanged since the previous solve, which had the same matrix (reuseMatrix)
+    float* guess = nullptr;          // set by the caller for SolverCtl::cycleGuess: the change of psi in an earlier similar solve (0: none); replaced by that of this solve
+    bool coefsFitFloat = false;      // set by the caller: the off-diagonals of the matrix are exactly representable in FP32
     unsigned preparedDirections = 0; // reset at the first solve of each unchanged-matrix sequence
 };
 

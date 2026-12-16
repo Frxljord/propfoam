@@ -54,13 +54,14 @@ void leastSquaresVectors(const DM& m, DArray<double>& lsInv, DArray<double>& lsP
 
 // Gradient of component c of F (Gauss linear or leastSquares), optionally cellLimited<minmod> 1 (cellLimitedGrad::calcGrad).
 // Output: internal gi[(i*ldc + col)*nC + cell], boundary gb[(i*ldc + col)*nB + j], i = direction.
-void gradComponent(const DM& m, const FV& F, int c, GradSpec gs, const double* lP, const double* lN, double* gi, double* gb, int col, int ldc)
+void gradComponent(const DM& m, const FV& F, int c, GradSpec gs, const double* lP, const double* lN, double* gi, double* gb, int col, int ldc, const int* cells, long nCells)
 {
     DM mm = m;
     const int nC = m.nC, nB = m.nB;
     const bool limited = gs.limited, lsq = gs.base == 1;
     const bool vec = F.nComp == 3;   // a vector component changes sign across the periodic boundary
-    forEach(nC, [=] __device__(long cell) {
+    forEach(cells ? nCells : nC, [=] __device__(long i_) {
+        const long cell = cells ? cells[i_] : i_;
         double g[3] = {0, 0, 0};
         const double* vin = F.in + size_t(c) * nC; const double* vb = F.b + size_t(c) * nB;
         if (lsq) {   // leastSquaresGrad::calcGrad, faces in OpenFOAM order (internal by index, then boundary)

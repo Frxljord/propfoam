@@ -10,7 +10,7 @@ void leastSquaresVectors(const DM& m, DArray<double>& lsInv, DArray<double>& lsP
 // Gradient of component c of F (Gauss linear or leastSquares), optionally cellLimited<minmod> 1.
 // Output: internal gi[(i*ldc + col)*nC + cell], boundary gb[(i*ldc + col)*nB + j], i = direction.
 void gradComponent(const DM& m, const FV& F, int c, GradSpec gs, const double* lsP, const double* lsN,
-                   double* gi, double* gb, int col, int ldc);
+                   double* gi, double* gb, int col, int ldc, const int* cells = nullptr, long nCells = 0);   // cells: only in these
 
 // fvm::laplacian(gamma, F) added to M with `sign`; see fvops.cu. ffc: nComp*nF scratch.
 void fvmLaplacian(const DM& m, Matrix& M, int comp0, Field& F, const double* gammaMagSf, double sign, bool storeFFC,

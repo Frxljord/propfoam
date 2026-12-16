@@ -1,6 +1,7 @@
 // simple_io.cu: the case fields of Simple (reading, boundary conditions, restartable output) and the forces.
 // See simple.cuh.
 #include "simple.cuh"
+#include "fvops.cuh"
 #include "case_dict.hpp"
 #include "field_layout.hpp"
 
@@ -149,7 +150,6 @@ void Simple::selectForcePatches()
 void Simple::forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3])
 {
     if (forcePatchNames.empty()) throw std::runtime_error("no patches to integrate forces over");
-    gradField(U, wk1, fTmp3);  // boundary gradient values (grad(U) scheme)
     for (int i = 0; i < 3; ++i) Fp[i] = Fv[i] = Mp[i] = Mv[i] = 0;
     for (const auto& name : forcePatchNames) {
         const Patch& pp = hm.patches[hm.patchID(name)];
@@ -165,6 +165,8 @@ void Simple::addPatchForces(const Patch& pp, double Fp[3], double Fv[3], double 
     const int np = pp.size, bs = pp.bstart, nB = m.nB, nF = m.nF, nI = m.nI;
     static DArray<double> pack;
     pack.alloc(size_t(np) * STRIDE);
+    // boundary gradient values (grad(U) scheme); they need the gradient in the cells at the patch only
+    for (int c = 0; c < 3; ++c) gradComponent(m, view(U, m), c, U.gs, lsP, lsN, wk1, fTmp3, c, 3, dmesh.own.p + nI + bs, np);
     const double *gbp = fTmp3.p, *pbp = p.b.p, *nbp = nut.b.p, *sfp = dmesh.Sf.p, *cfp = dmesh.Cf.p;
     double* out = pack.p;
     forEach(np, [=] __device__(long i) {

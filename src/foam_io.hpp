@@ -48,6 +48,7 @@ struct FoamFile {
 
 FoamFile readFoamFile(const std::string& path);
 Dict parseDictFile(const std::string& path);  // whole body as dict
+Dict parsePlainDictFile(const std::string& path);  // the same for a file without FoamFile header
 
 // polyMesh lists
 std::vector<int32_t> readLabelList(const std::string& path);

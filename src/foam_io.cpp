@@ -267,6 +267,14 @@ Dict parseDictFile(const std::string& path)
     return *parseDict(L, true);
 }
 
+Dict parsePlainDictFile(const std::string& path)
+{
+    const std::string data = slurp(path);
+    Lexer L(data, 0, false);
+    L.dir = std::filesystem::path(path).parent_path().string();
+    return *parseDict(L, true);
+}
+
 // top-level list "N ( ... )"
 template<class T>
 static std::vector<T> readTopList(const FoamFile& F, size_t& pos, int nComp)

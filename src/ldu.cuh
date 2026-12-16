@@ -55,6 +55,15 @@ __device__ inline double lduAmulRow(const LduView& A, const double* x, int c)
     for (int f = A.ownStart[c]; f < A.ownStart[c + 1]; ++f) v += A.up[f] * x[A.u[f]];
     return v;
 }
+// lduAmulRow and lduSumARow in one pass
+template<class X>
+__device__ inline void lduAmulSumRow(const LduView& A, const X* x, int c, double& ax, double& sum)
+{
+    double v = A.d[c] * x[c], s = A.d[c];
+    for (int k = A.loStart[c]; k < A.loStart[c + 1]; ++k) { const int f = A.loFace[k]; const double a = A.lo[f]; v += a * x[A.l[f]]; s += a; }
+    for (int f = A.ownStart[c]; f < A.ownStart[c + 1]; ++f) { const double a = A.up[f]; v += a * x[A.u[f]]; s += a; }
+    ax = v; sum = s;
+}
 __device__ inline double lduResidualRow(const LduView& A, const double* x, const double* b, int c)
 {
     double r = b[c] - A.d[c] * x[c];

@@ -18,7 +18,7 @@ build/%.o: src/%.cpp src/*.hpp
 build/test_mesh: tests/test_mesh.cpp $(HOST_OBJ)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-CU_SRC := src/linsolve.cu src/ldu.cu src/fvops.cu src/ofsolvers.cu src/simple.cu src/simple_io.cu src/momentum.cu src/turbulence.cu src/transient.cu src/potential.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
+CU_SRC := src/linsolve.cu src/ldu.cu src/fvops.cu src/ofsolvers.cu src/simple.cu src/simple_io.cu src/momentum.cu src/turbulence.cu src/fast.cu src/transient.cu src/potential.cu src/motion.cu src/gpumover.cu src/f1a.cu src/acoustics.cu
 CU_OBJ := $(CU_SRC:src/%.cu=build/%.o)
 build/%.o: src/%.cu src/*.cuh src/*.hpp src/*.h
 	@mkdir -p build

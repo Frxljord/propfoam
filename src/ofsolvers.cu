@@ -2,6 +2,7 @@
 #include "ofsolvers.cuh"
 #include "mesh.hpp"
 #include "vec.hpp"
+#include <cuda_fp16.h>
 #include <math_constants.h>
 
 #include <cooperative_groups.h>
@@ -23,10 +24,12 @@ struct GLevel {                       // coarse level k >= 1 (OpenFOAM matrixLev
     DArray<double> d, up, rD, corr, src, bPrime, rA, Acf, chebyBound;
     DArray<int> chebyNb; DArray<double> chebyCoef;   // lower-face cache for the Chebyshev smoother (see LduView)
 };
+template<class C> struct MHier;   // mixedmg.cuh
 struct GamgHierarchy {
     int nCalls = 0;                   // pairGAMGAgglomeration::agglomerate calls (each toggles forward_)
     std::vector<GLevel> L;            // L[0] unused (finest = mesh)
     DArray<double> coarsestWork;
+    std::shared_ptr<MHier<float>> m32; std::shared_ptr<MHier<__half>> m16;   // low-precision V-cycle levels, built on first use
 };
 
 namespace {
@@ -335,18 +338,21 @@ __global__ void kChebyFused(LduView A, const double* invD, const double* bound, 
         grid.sync();
     }
 }
+// co-resident blocks: occupancy x SM count (a cooperative launch needs all of them resident)
+template <class K>
+static int cooperativeBlocks(K kernel)
+{
+    int dev = 0, sms = 0, perSm = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, kernel, TPB, 0));
+    return std::max(1, sms * perSm);
+}
 template <int T>
 static void launchChebyFused(const LduView& A, const double* invD, const double* bound, const ChebyWeights& W,
                              double* x, double* work, const double* b)
 {
-    static int maxBlocks = 0;   // co-resident blocks: occupancy x SM count (cooperative launch needs all resident)
-    if (!maxBlocks) {
-        int dev = 0, sms = 0, perSm = 0;
-        CK(cudaGetDevice(&dev));
-        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, kChebyFused<T>, TPB, 0));
-        maxBlocks = std::max(1, sms * perSm);
-    }
+    static const int maxBlocks = cooperativeBlocks(kChebyFused<T>);
     const long threads = long(A.n) * T;
     const int nb = int(std::min<long>(maxBlocks, (threads + TPB - 1) / TPB));
     LduView a = A; ChebyWeights w = W;
@@ -359,6 +365,13 @@ static void chebyFusedSweeps(const LduView& A, const double* invD, const double*
     withChebyLanes(A.n, [&](auto lanes) { launchChebyFused<decltype(lanes)::value>(A, invD, bound, W, x, work, b); });
 }
 
+// Richardson weight (times the spectral bound) of step s = sweep * degree + i: root k = degree - 1 - i, large roots first
+static double chebyWeight(int s, int degree, double ratio)
+{
+    const double theta = 0.5 * (1 + 1 / ratio), delta = 0.5 * (1 - 1 / ratio);
+    const int k = degree - 1 - s % degree;
+    return 1.0 / (theta - delta * std::cos(PI * (k + 0.5) / degree));
+}
 void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
                      double* x, const double* b, double* work, int degree, double ratio, int nSweeps)
 {
@@ -366,14 +379,11 @@ void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
         throw std::runtime_error("invalid Chebyshev degree or spectral ratio");
     // Factored first-kind Chebyshev polynomial: Richardson steps at its roots.
     // Visit large roots first to limit intermediate growth for these low degrees.
-    const double theta = 0.5 * (1 + 1 / ratio), delta = 0.5 * (1 - 1 / ratio);
     // Each Richardson step is one fused kernel (residual, Jacobi scaling and update) that reads the old iterate and
     // writes the new one, ping-ponging between x and work. Arithmetic order is unchanged, so results are bit-identical
     // to the former separate residual/update kernels.
     const int steps = nSweeps * degree;
-    // weights are the same host values as before, in the same order
-    // step s = sweep * degree + i visits root k = degree - 1 - i (large roots first)
-    auto weightAt = [&](int s) { const int k = degree - 1 - s % degree; return 1.0 / (theta - delta * std::cos(PI * (k + 0.5) / degree)); };
+    auto weightAt = [&](int s) { return chebyWeight(s, degree, ratio); };
     if ((A.loCoef || chebyLanes(A.n) > 1) && steps <= ChebyWeights::MAX && A.n > 0) {
         ChebyWeights W{}; W.n = steps;
         for (int s = 0; s < steps; ++s) W.w[s] = weightAt(s);
@@ -387,6 +397,10 @@ void chebyshevSmooth(const LduView& A, const double* invD, const double* bound,
     }
     if (steps & 1) CK(cudaMemcpyAsync(x, work, size_t(A.n) * sizeof(double), cudaMemcpyDeviceToDevice, curStream()));
 }
+
+static bool usesMixedCycle(const SolverCtl& ctl) { return ctl.smoother == "Chebyshev" && ctl.cyclePrecision != 64; }
+static void prepareMixedLevels(GamgHierarchy& H, const SolverCtl& ctl, const LduAddr& a0);   // after mixedmg.cuh below
+static void prepareFloatRows(GamgHierarchy& H, const SolverCtl& ctl);
 
 GamgHierarchy& OFSolvers::hierarchy(bool fwd, const SolverCtl& ctl)
 {
@@ -423,6 +437,12 @@ __global__ void kLoopStart(const double* sc, SolveState* s, LoopCtl c, CondHandl
     cudaGraphSetConditional(h, (c.minIter > 0 || !converged(s->fin, s->init, c.tol, c.relTol)) ? 1u : 0u);
 }
 // end of an iteration (sc[0] = sum|r|): while ((iters += inc) < maxIter && !converged) || iters < minIter
+// after kLoopStart and a correction of the initial guess: its residual. The tolerances stay relative to the residual kLoopStart saw.
+__global__ void kLoopGuess(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
+{
+    s->fin = sc[0] / s->nf;
+    cudaGraphSetConditional(h, (!converged(s->fin, s->init, c.tol, c.relTol) || c.minIter > 0) ? 1u : 0u);
+}
 __global__ void kLoopStep(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
 {
     if (s->singular) { cudaGraphSetConditional(h, 0u); return; }   // PCG checkSingularity: break
@@ -435,13 +455,13 @@ __global__ void kLoopStep(const double* sc, SolveState* s, LoopCtl c, CondHandle
 void OFSolvers::normFactor(const LduView& A, const double* b, const double* psi, double* Ap, double* res)
 {
     const int n = A.n; double* sc = scal;
-    lduAmul(A, psi, Ap);
     devSum<1>(n, [=] __device__(long i, double* a) { a[0] += psi[i]; }, sc);  // -> sc[0]
     devSum<2>(n, [=] __device__(long i, double* a) {
         const double xRef = sc[0] / n;
-        const double t = lduSumARow(A, int(i)) * xRef;
-        res[i] = b[i] - Ap[i];
-        a[0] += fabs(Ap[i] - t) + fabs(b[i] - t);
+        double ax, sum; lduAmulSumRow(A, psi, int(i), ax, sum);
+        const double t = sum * xRef;
+        Ap[i] = ax; res[i] = b[i] - ax;
+        a[0] += fabs(ax - t) + fabs(b[i] - t);
         a[1] += fabs(res[i]);
     }, sc + 1);
 }
@@ -453,6 +473,8 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
     if (ctl.smoother == "Chebyshev" && (ctl.name != "GAMG" || ctl.chebyDegree < 1 || ctl.chebyDegree > 16 ||
         !std::isfinite(ctl.chebyRatio) || ctl.chebyRatio <= 1))
         throw std::runtime_error("Chebyshev requires symmetric GAMG, degree 1..16 and finite ratio > 1");
+    if (ctl.cyclePrecision != 64 && (ctl.smoother != "Chebyshev" || (ctl.cyclePrecision != 32 && ctl.cyclePrecision != 16)))
+        throw std::runtime_error("the V-cycle precision is 64, 32 or 16 bits, the last two with the Chebyshev smoother");
     const LduView A = view(a0, d, up, lo, coloured);
     bool dir = false;
     if (ctl.name == "GAMG") {
@@ -461,7 +483,10 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
             throw std::runtime_error("GAMG: supported settings are nPreSweeps 0, interpolateCorrection no, scaleCorrection yes, directSolveCoarsest no");
         if (!capturing()) {   // host build + upload, never inside a capture
             hierarchy(true, ctl); hierarchy(false, ctl);
-            if (ctl.smoother == "Chebyshev") { chebyFineNb.alloc(std::max<size_t>(a0.nF, 1)); chebyFineCoef.alloc(std::max<size_t>(a0.nF, 1)); }
+            if (usesMixedCycle(ctl)) { prepareMixedLevels(hierarchy(true, ctl), ctl, a0); prepareMixedLevels(hierarchy(false, ctl), ctl, a0);
+                if (ctl.cycleCG) { cgQ.alloc(a0.n); cgP.alloc(a0.n); cgS.alloc(4); }
+                if (coefsFitFloat) { prepareFloatRows(hierarchy(true, ctl), ctl); prepareFloatRows(hierarchy(false, ctl), ctl); } }
+            else if (ctl.smoother == "Chebyshev") { chebyFineNb.alloc(std::max<size_t>(a0.nF, 1)); chebyFineCoef.alloc(std::max<size_t>(a0.nF, 1)); }
         }
         dir = agglomerate(ctl);
     } else if (ctl.name == "PCG") {
@@ -474,10 +499,11 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
     if (!reuseMatrix) preparedDirections = 0;
     const bool reuseCoarse = reuseMatrix && (preparedDirections & (1u << dir));
     if (ctl.name == "GAMG") preparedDirections |= 1u << dir;
-    solveGraphs.run(SolveKey{&ctl, d, up, lo, b, psi, st, dir, coloured, reuseMatrix, reuseCoarse}, [&] {
+    const bool warm = psiKept && reuseMatrix && ctl.name == "GAMG" && usesMixedCycle(ctl);
+    solveGraphs.run(SolveKey{&ctl, d, up, lo, b, psi, st, dir, coloured, reuseMatrix, reuseCoarse, warm, coefsFitFloat, ctl.cycleCG && ctl.cycleGuess ? guess : nullptr}, [&] {
         if (ctl.name == "smoothSolver") smoothSolver(A, b, psi, ctl, st);
         else if (ctl.name == "PCG") pcg(A, b, psi, ctl, st);
-        else gamg(A, b, psi, ctl, st, dir, reuseMatrix, reuseCoarse);
+        else gamg(A, b, psi, ctl, st, dir, reuseMatrix, reuseCoarse, warm);
     });
 }
 
@@ -614,6 +640,34 @@ __global__ void kCoarsestPCG(CoarsestArgs c)
     } while (++it < c.maxIter && !conv(fin));
 }
 
+static void launchCoarsest(GamgHierarchy& H, const SolverCtl& ctl)
+{
+    GLevel& g = H.L.back();
+    CoarsestArgs ca{g.addr.n, g.addr.nF, g.addr.l, g.addr.u, g.d, g.up, g.src, g.corr, H.coarsestWork, ctl.tol, ctl.relTol, 1000};
+    kCoarsestPCG<<<1, 1, 0, curStream()>>>(ca); CK(cudaGetLastError());
+}
+} // namespace gf
+#include "mixedmg.cuh"
+namespace gf {
+// f(hierarchy) with the low-precision levels of H for ctl.cyclePrecision
+template<class F> static void withMixed(GamgHierarchy& H, const SolverCtl& ctl, F f) { if (ctl.cyclePrecision == 16) f(*H.m16); else f(*H.m32); }
+template<class C> static void buildMixed(std::shared_ptr<MHier<C>>& h, const GamgHierarchy& H, const LduAddr& a0)
+{
+    if (h) return;
+    h = std::make_shared<MHier<C>>();
+    h->L.resize(H.L.size() - 1);
+    for (size_t k = 0; k < h->L.size(); ++k) mixedPattern(h->L[k], k ? H.L[k].addr : a0);
+    h->Kd = int(h->L.size());
+    for (int k = h->Kd - 1; k >= 1; --k) if (h->L[k].n <= DENSE_MAX) h->Kd = k;
+    if (h->Kd < int(h->L.size())) h->inv.alloc(size_t(h->L[h->Kd].n) * h->L[h->Kd].n);
+}
+static void prepareMixedLevels(GamgHierarchy& H, const SolverCtl& ctl, const LduAddr& a0)
+{
+    if (ctl.cyclePrecision == 16) buildMixed(H.m16, H, a0); else buildMixed(H.m32, H, a0);
+}
+
+static void prepareFloatRows(GamgHierarchy& H, const SolverCtl& ctl) { withMixed(H, ctl, [&](auto& mh) { mh.L[0].a.alloc(mh.L[0].o.n); }); }
+
 // GAMGSolver::scale: field = sf*field + (source - sf*A field)/D, sf = (field.source)/stabilise(field.A field)
 static void gamgScale(const LduView& A, double* field, double* Acf, const double* source, double* sc)
 {
@@ -626,7 +680,7 @@ static void gamgScale(const LduView& A, double* field, double* Acf, const double
     });
 }
 
-void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool dir, bool reuseMatrix, bool reuseCoarse)
+void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const SolverCtl& ctl, SolveState* st, bool dir, bool reuseMatrix, bool reuseCoarse, bool warm)
 {
     GamgHierarchy& H_ = hierarchy(dir, ctl);
     auto& L = H_.L;
@@ -634,7 +688,7 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
     double *Ap = Apsi, *res = r, *corr0 = rA, *sc = scal;
     const LoopCtl lc = loopCtl(ctl, 1);
     auto lv = [&](int k) { return view(L[k].addr, L[k].d, L[k].up, nullptr, coloured); };
-    const bool cheby = ctl.smoother == "Chebyshev";
+    const bool cheby = ctl.smoother == "Chebyshev", mixed = usesMixedCycle(ctl);
     // the lower-face cache is valid for the matrix prepared with the Chebyshev bounds (same lifetime)
     auto withCache = [&](LduView V, const int* nb, const double* coef) { if (cheby) { V.loNb = nb; V.loCoef = coef; } return V; };
     auto restrictTo = [&](int k, const double* fine) {   // restrictField: cf = 0; cf[map[i]] += ff[i] (i ascending)
@@ -645,10 +699,25 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
         const int* mp = L[k].map; const double* cc = L[k].corr;
         forEach(nFine, [=] __device__(long i) { fine[i] = cc[mp[i]]; });
     };
+    const bool rows32 = mixed && coefsFitFloat; FloatRows R{};
+    float* D = mixed && ctl.cycleCG && ctl.cycleGuess ? guess : nullptr;   // accumulates the change of psi
+    if (rows32) withMixed(H_, ctl, [&](auto& mh) { auto& l0 = mh.L[0]; R = {l0.rs, l0.col, l0.off, l0.a}; });
     deviceWhile([&](CondHandle h) {
-    normFactor(A, b, psi, Ap, res);   // finestResidual = source - Apsi
+    if (mixed && !reuseCoarse) withMixed(H_, ctl, [&](auto& mh) { mixedFill(mh.L[0], A, chebyBound, rows32); });   // first: the residual uses its rows
+    if (!mixed) normFactor(A, b, psi, Ap, res);   // finestResidual = source - Apsi
+    else {   // the same, keeping the row sums (in rA) and A psi for a following solve with this matrix and psi
+        double* rowSum = corr0; const int n = A.n;
+        devSum<1>(n, [=] __device__(long i, double* a) { a[0] += psi[i]; }, sc);
+        devSum<2>(n, [=] __device__(long i, double* a) {
+            double ax, sum;
+            if (warm) { ax = Ap[i]; sum = rowSum[i]; } else { if (rows32) floatAmulRow(R, A.d, psi, int(i), ax, sum); else lduAmulSumRow(A, psi, int(i), ax, sum); Ap[i] = ax; rowSum[i] = sum; }
+            const double t = sum * (sc[0] / n), ri = b[i] - ax; res[i] = ri;
+            a[0] += fabs(ax - t) + fabs(b[i] - t); a[1] += fabs(ri);
+        }, sc + 1);
+    }
     // coarse matrices (agglomerateMatrix, symmetric): diag = sum fine diag (cells ascending) + 2*upper (internal faces ascending)
-    if (!reuseCoarse) for (int k = 1; k <= K; ++k) {
+    int Kc = K; if (mixed) withMixed(H_, ctl, [&](auto& mh) { Kc = mh.Kd; });   // last level of the cycle
+    if (!reuseCoarse) for (int k = 1; k <= Kc; ++k) {
         const double* fd = k == 1 ? A.d : L[k - 1].d.p;
         const double* fu = k == 1 ? A.up : L[k - 1].up.p;
         GLevel& g = L[k];
@@ -667,21 +736,58 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
         if (!reuseMatrix) dicReciprocalD(a0, A, rD);
         if (!reuseCoarse) for (int k = 1; k <= K; ++k) dicReciprocalD(L[k].addr, view(L[k].addr, L[k].d, L[k].up, nullptr, coloured), L[k].rD);
     }
-    if (cheby) {
+    if (cheby && !mixed) {
         if (!reuseMatrix) prepareChebyshev(A, rD, chebyBound, chebyFineNb.p, chebyFineCoef.p);
         if (!reuseCoarse) for (int k = 1; k <= K; ++k)
             prepareChebyshev(lv(k), L[k].rD, L[k].chebyBound, L[k].chebyNb.p, L[k].chebyCoef.p);
     }
+    if (mixed && !reuseCoarse) withMixed(H_, ctl, [&](auto& mh) {
+        for (int k = 1; k < Kc; ++k) mixedFill(mh.L[k], lv(k), L[k].chebyBound, false);
+        if (Kc < K) denseInverse(lv(Kc), mh.L[Kc].d, mh.inv);
+    });
     kLoopStart<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
+    if (mixed && ctl.cycleCG) {
+        double* s = cgS;
+        if (!D) forEach(1, [=] __device__(long) { s[3] = 0; });
+        else {   // the earlier correction, scaled to minimise the energy norm of the error, is the first search direction
+            float* P = cgP; double* Q = cgQ;
+            devSum<2>(A.n, [=] __device__(long i, double* a) {
+                double q, sum; if (rows32) floatAmulRow(R, A.d, D, int(i), q, sum); else lduAmulSumRow(A, D, int(i), q, sum);
+                Q[i] = q; a[0] += D[i] * q; a[1] += D[i] * res[i];
+            }, s + 1);
+            devSum<1>(A.n, [=] __device__(long i, double* a) {
+                const double al = s[1] != 0 ? s[2] / s[1] : 0.0, dx = al * Q[i], ri = res[i] - dx;
+                P[i] = D[i]; D[i] = float(al * D[i]); psi[i] += al * P[i]; Ap[i] += dx; res[i] = ri; a[0] += fabs(ri);
+            }, sc);
+            forEach(1, [=] __device__(long) { s[3] = s[1] != 0; });   // (the matrix is negative definite)
+            kLoopGuess<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
+        }
+    }
     }, [&](CondHandle h) {
         // ---- V-cycle (nPreSweeps 0)
+        if (mixed && ctl.cycleCG) {
+            // flexible CG: z = cycle(r); p = z - (z.q_old)/(p_old.q_old) p; q = A p; psi += (p.r)/(p.q) p. Ap follows psi.
+            const float* z = nullptr; withMixed(H_, ctl, [&](auto& mh) { mixedCycle(A, H_, mh, chebyBound.p, ctl, res, nullptr, sc); z = mh.L[0].x; });
+            float* P = cgP; double *Q = cgQ, *s = cgS;   // s: z.q_old, p.q, p.r, whether there is a p_old
+            devSum<1>(A.n, [=] __device__(long i, double* a) { if (s[3] != 0) a[0] += z[i] * Q[i]; }, s);
+            forEach(A.n, [=] __device__(long i) { P[i] = s[3] != 0 && s[1] != 0 ? z[i] - float(s[0] / s[1]) * P[i] : z[i]; });
+            devSum<2>(A.n, [=] __device__(long i, double* a) {
+                double q, sum; if (rows32) floatAmulRow(R, A.d, P, int(i), q, sum); else lduAmulSumRow(A, P, int(i), q, sum);
+                Q[i] = q; a[0] += P[i] * q; a[1] += P[i] * res[i];
+            }, s + 1);
+            devSum<1>(A.n, [=] __device__(long i, double* a) {
+                const double al = s[1] != 0 ? s[2] / s[1] : 0.0, dx = al * Q[i], ri = res[i] - dx;
+                psi[i] += al * P[i]; if (D) D[i] += float(al * P[i]); Ap[i] += dx; res[i] = ri; a[0] += fabs(ri);
+            }, sc);
+            forEach(1, [=] __device__(long) { s[3] = 1; });
+            kLoopStep<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
+            return;
+        }
+        if (mixed) withMixed(H_, ctl, [&](auto& mh) { mixedCycle(A, H_, mh, chebyBound.p, ctl, res, psi, sc); });
+        else {
         restrictTo(1, res);
         for (int k = 1; k < K; ++k) restrictTo(k + 1, L[k].src);
-        {
-            GLevel& g = L[K];
-            CoarsestArgs ca{g.addr.n, g.addr.nF, g.addr.l, g.addr.u, g.d, g.up, g.src, g.corr, H_.coarsestWork, ctl.tol, ctl.relTol, 1000};
-            kCoarsestPCG<<<1, 1, 0, curStream()>>>(ca); CK(cudaGetLastError());
-        }
+        launchCoarsest(H_, ctl);
         for (int k = K - 1; k >= 1; --k) {               // OpenFOAM leveli = k - 1
             const int leveli = k - 1;
             prolongTo(k + 1, L[k].corr, L[k].addr.n);
@@ -695,9 +801,11 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
         forEach(A.n, [=] __device__(long i) { psi[i] += corr0[i]; });
         smooth(a0, withCache(A, chebyFineNb.p, chebyFineCoef.p), ctl.smoother, rD, psi, b, bPrime, wA, ctl.nFinestSweeps, true,
                chebyBound, ctl.chebyDegree, ctl.chebyRatio);
+        }
         // ---- residual
-        lduAmul(A, psi, Ap);
-        devSum<1>(A.n, [=] __device__(long i, double* a) { const double ri = b[i] - Ap[i]; res[i] = ri; a[0] += fabs(ri); }, sc);
+        devSum<1>(A.n, [=] __device__(long i, double* a) {
+            double ax, sum; if (rows32) floatAmulRow(R, A.d, psi, int(i), ax, sum); else ax = lduAmulRow(A, psi, int(i));
+            const double ri = b[i] - ax; if (mixed) Ap[i] = ax; res[i] = ri; a[0] += fabs(ri); }, sc);
         kLoopStep<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     });
 }

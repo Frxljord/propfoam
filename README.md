@@ -16,6 +16,7 @@
 
 - [Quick start](#quick-start)
 - [Pressure backends](#pressure-backends)
+- [Fastest settings](#fastest-settings)
 - [Potential flow initialisation](#potential-flow-initialisation)
 - [Acoustics](#acoustics-farassat-1a)
 - [Performance and accuracy](#performance-and-accuracy)
@@ -64,7 +65,7 @@ This writes `DIR/<time>` at every write time and at the end of a transient run, 
 
 ## Pressure backends
 
-Momentum and turbulence always use the native FP64 implementations. The pressure solver is selectable:
+Momentum and turbulence use the native FP64 implementations, except with [`-fastest`](#fastest-settings). The pressure solver is selectable:
 
 | Option | Pressure solver |
 | --- | --- |
@@ -74,6 +75,7 @@ Momentum and turbulence always use the native FP64 implementations. The pressure
 | `--p-backend native` | The case's own solver dictionary |
 
 - `--amgx-config PATH` replaces the bundled [`configs/amgx_pressure_fp64.json`](configs/amgx_pressure_fp64.json).
+- `--p-precision 64|32|16` sets the precision of the matrix coefficients in the Chebyshev V-cycle (default 64). With 32 or 16 the V-cycle's vectors are FP32. The V-cycle only computes a correction: the pressure, its residual and the convergence test stay FP64.
 - AMGX options and native smoother controls cannot be mixed. `--p-smoother Chebyshev` selects the native backend.
 - The case's pressure tolerances, maximum iterations, boundary contributions and previous pressure initial guess are preserved.
 - Every AMGX solution is measured against the true FP64 OpenFOAM residual and original `normFactor`. By default a missed criterion prints one warning and the run continues; `--strict-pressure` makes it an error. Non-finite residuals are always an error.
@@ -89,6 +91,38 @@ make build/gfrun_exact
 ```bash
 build/gfrun_exact CASE --iters 50 --fixed-iters
 ```
+
+## Fastest settings
+
+```bash
+build/gfrun CASE -fastest
+build/gfrun CASE -fp64
+build/gfrun CASE --settings FILE
+```
+
+The precision of each step and the solver choices that go with it are read from a file: [`configs/fastest`](configs/fastest), [`configs/fp64`](configs/fp64) or your own. `-fp64` computes everything in FP64, like a run without any of these options. To try other combinations, copy `configs/fastest` and change it.
+
+| Entries | Choices |
+| --- | --- |
+| `momentumAssembly`, `pressureAssembly`, `turbulenceAssembly` | 64, 32 |
+| `momentumSweeps`, `turbulenceSweeps` (Gauss-Seidel) | 64, 32 |
+| `pressureMatrix` (for the solver's residual) | 64, 32 |
+| `pressureVcycle` | 64, 32, 16 |
+| `pressureCG`, `pressureGuess`, `pressureCoarseSweeps`, `pressureSolver`, `sweeps` | Solver choices, explained in the file |
+
+`steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. Moving meshes and IDDES always use FP64 assembly, and `gfrun` keeps AMGX for moving meshes.
+
+The equations, schemes, boundary conditions and convergence criteria are those of the case. Fields, fluxes, matrix diagonals and the residual each solve starts from are always FP64. Steady results differ from the FP64 path by rounding. Transient results also differ within the solver tolerances, because the solvers stop at different points: all velocity components are swept until the last one has converged, and the pressure solver is another one. With tight tolerances and fixed sweep counts the two paths agreed to 6e-7 in thrust. Use `-fp64` for OpenFOAM regression work.
+
+Run time, 2,668,414 cells, RTX PRO 4500 Blackwell, otherwise idle GPU, median of 60 iterations or steps (30 for transient `gfrun -fp64`):
+
+| Settings | Steady iteration | Transient step |
+| --- | ---: | ---: |
+| `gfrun -fp64` (AMGX) | 210 ms | 327 ms |
+| `gfrun_exact -fp64 --coloured --p-backend chebyshev` | 140 ms | 348 ms |
+| `-fastest` | 42 ms | 107 ms |
+
+Steady: 3 pressure solves per iteration. Transient: Euler, time step 1e-6 s, 1 outer corrector, 2 pressure correctors, 1 non-orthogonal corrector.
 
 ## Potential flow initialisation
 

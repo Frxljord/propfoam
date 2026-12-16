@@ -147,11 +147,15 @@ void Simple::recordHostSolve(SolveState* st, const Perf& P)
 // solve component c of M for F (fvMatrix::solveSegregated): diag + internalCoeffs_c, source + boundaryCoeffs_c
 void Simple::solveMatrix(Matrix& M, Field& F, int c, const SolverCtl& ctl, bool symmetric, const char* name, bool reuseMatrix)
 {
+    segregatedSystem(m, M, c, dTmp, bTmp);
+    solveSystem(M, dTmp, bTmp, F, c, ctl, symmetric, name, reuseMatrix);
+}
+// the same with the completed diagonal d and source b of component c given; M supplies the off-diagonals
+void Simple::solveSystem(Matrix& M, const double* d, const double* b, Field& F, int c, const SolverCtl& ctl, bool symmetric, const char* name, bool reuseMatrix)
+{
     if (int(slotNames.size()) >= int(slots.n)) throw std::runtime_error("too many solves per iteration");
     SolveState* st = slots.p + slotNames.size(); slotNames.push_back(name);
     DM mm = m; const int nC = m.nC;
-    double *d = dTmp, *b = bTmp;
-    segregatedSystem(m, M, c, d, b);
     double* x = F.in.p + size_t(c) * nC;
     // vector components that change sign across the periodic boundary couple with negated coefficients
     const double *upC = M.upper, *loC = M.asym ? M.lower.p : nullptr;
@@ -187,6 +191,7 @@ void Simple::bound(Field& F, double lower)
     // fvc::average(max(vsf, lower)): sum(magSf*interpolate)/sum(magSf) over cell faces
     DM mm = m; double* tmp = boundTmp;
     forEach(nC, [=] __device__(long c) {
+        if (*nLow == 0.0) return;   // the average is used only where the field is bounded
         double s = 0.0, a = 0.0;
         for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) {
             const int f = mm.cf[k];
@@ -277,8 +282,8 @@ void Simple::iterateBody()
     // simple.loop(): storePrevIter for relaxed fields (p)
     pPrevIn.copyFrom(p.in); pPrevB.copyFrom(p.b);
     stage("S.start");
-    momentumAndPressure();
-    turbulence();
+    if (fast) { fastMomentumAndPressure(); fastTurbulence(); }   // these follow `prec`
+    else { momentumAndPressure(); turbulence(); }
     stage("S.end");
 }
 

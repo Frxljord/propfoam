@@ -19,6 +19,7 @@ namespace gf {
 struct IterPerf { std::map<std::string, Perf> first; std::map<std::string, std::vector<Perf>> all; };
 
 struct GpuMotion;
+struct FastData;   // fast.cuh
 
 // kOmegaSST blending and limiter functions (device)
 struct SST {
@@ -118,6 +119,7 @@ public:
     void boundedSp(Matrix& M);
     void relax(Matrix& M, Field& F, double alpha);
     void solveMatrix(Matrix& M, Field& F, int c, const SolverCtl& ctl, bool symmetric, const char* name, bool reuseMatrix = false);
+    void solveSystem(Matrix& M, const double* d, const double* b, Field& F, int c, const SolverCtl& ctl, bool symmetric, const char* name, bool reuseMatrix = false);
     void iterateBody();
     void readPerformance();
     struct IterGraph { cudaGraphExec_t exec = nullptr; bool endForward = true; std::vector<std::string> slotNames; };
@@ -212,6 +214,43 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void computeTransitionOnset();
     void solveGammaEquation();
     void computePkLimiter();
+    // ---- fast.cu: the same equations with mixed-precision assembly (steady runs)
+    bool enableFast(const AssemblyPrecision& p);   // false: not available for this case, nothing changed
+    std::vector<DArray<float>> pGuess; int nPSolves = 0;   // SolverCtl::cycleGuess: one per pressure solve of a time step
+    float* pressureGuess(const SolverCtl& ctl);
+    AssemblyPrecision prec;                   // set by enableFast()
+    bool momentumNeedsFP64Matrix() const;     // the matrix of fastMomentumEquation() is also read by FP64 code
+    std::shared_ptr<FastData> fast;           // set by enableFast()
+    template <int NC, bool LIM> void fastGradient(const Field& F, const float* G, float* g, float* gb, bool wallOnly);
+    template <bool LIM> void fastGradientPair(const Field& E, const Field& F, const float* G, float* ge, float* geb, float* gf, float* gfb);
+    void fastBoundaryGrad(const Field& F, const float* g, float* gb);
+    void fastGrad(const Field& F, float* g, float* gb, bool wallOnly = false);
+    void fastGradPair(const Field& E, float* ge, float* geb, const Field& F, float* gf, float* gfb);
+    void fastMomentumAndPressure();
+    void fastMomentumEquation(Matrix& M);
+    void fastMomentumSolve(Matrix& M);
+    void fastHbyA(Matrix& M);
+    void fastFluxes();
+    void fastPressureEquation(const double* rq, bool lastCorr);
+    struct DdtTerm {
+        double c = 0, c0 = 0, c00 = 0, c000 = 0; const double *a = nullptr, *b = nullptr, *e = nullptr;
+        __device__ double source(size_t i) const { return a ? c0 * a[i] - c00 * b[i] + c000 * e[i] : 0.0; }
+    };
+    DdtTerm ddtTerm(const double* old, const double* oldOld, const double* old3) const;
+    void fastSolve(Matrix& M, const double* src, const float* gp, Field& F, int c, const SolverCtl& ctl, bool symmetric, const char* name, bool reuse = false);
+    template <class D> void fastScalarFaces(Matrix& M, Field& F, const float* g, bool limited, bool linearUpwind, const SolverCtl& ctl, D diffusivity);
+    template <class D> void fastScalarBoundary(Matrix& M, Field& F, D diffusivity);
+    bool pairedKOmega() const;
+    void fastKOmegaFaces();
+    template <bool WALL, class S> void fastScalarCells(Matrix& M, Field& F, bool bounded, double alpha, const SolverCtl& ctl, const float* fc, const DdtTerm& dt, S sources);
+    bool fastSmootherFits(const SolverCtl& ctl) const;
+    template <int NC> void fastSmooth(Field& F, const SolverCtl& ctl, const char* const* names);
+    void fastScalarSolve(Matrix& M, Field& F, const SolverCtl& ctl, const char* name);
+    void fastTurbulence();
+    void fastNut();
+    void fastOmega();
+    void fastK();
+    void fastGamma();
     void stage(const char* name) { if (hook) hook(name); }
     LinearSolver ls;
     OFSolvers ofs;
