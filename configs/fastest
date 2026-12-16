@@ -2,8 +2,8 @@
 // Options given on the command line win over the file. Precisions are in bits.
 
 pressureSolver      auto;         // auto | default | amgx | exact | chebyshev
-                                  //   auto: chebyshev, except that gfrun keeps AMGX for a moving mesh (mesh motion then stays on the GPU)
-                                  //   default: the program's own default (gfrun: amgx, gfrun_exact: exact)
+                                  //   auto: chebyshev, but amgx for a moving mesh (mesh motion then stays on the GPU)
+                                  //   default: amgx
 sweeps              coloured;     // coloured | ordered (OpenFOAM's cell order) Gauss-Seidel and DIC sweeps
 
 // Pressure equation

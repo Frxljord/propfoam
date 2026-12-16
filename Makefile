@@ -36,18 +36,13 @@ NATIVE_TESTS := $(addprefix build/,test_twin test_solvers bench_ldu test_chebysh
 $(NATIVE_TESTS): build/%: tests/%.cu build/libgf.a
 	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
 
-# the flow solver (gfrun), with AMGX by default; gfrun_exact uses the native solvers only
-build/gfrun_exact: build/%_exact: tests/%.cu tests/cli.hpp build/libgf.a Makefile
-	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
-
 AMGX ?= $(CURDIR)/third_party/AMGX
 # Link CUDA dependencies directly: AMGX's build can contain an empty RUNPATH.
 AMGX_LINK = $(LDCUDA) -L$(AMGX)/build -Xlinker -rpath=$(AMGX)/build -Xlinker --disable-new-dtags -lamgxsh -Xlinker --no-as-needed -lcublas -lcusparse -lcusolver
-# builds that link AMGX; DEFS selects the variant
+# the flow solver and its variants; DEFS selects the variant
 GFRUN_AMGX := build/gfrun build/gfrun_amgx build/gfrun_amgx_fp32 build/gfrun_amgx_fp32_correction
-$(GFRUN_AMGX): DEFS = -DGF_AMGX -DGF_DEFAULT_AMGX
-build/gfrun_amgx_fp32: DEFS += -DGF_AMGX_FP32
-build/gfrun_amgx_fp32_correction: DEFS += -DGF_AMGX_FP32 -DGF_AMGX_CORRECTION
+build/gfrun_amgx_fp32: DEFS = -DGF_AMGX_FP32
+build/gfrun_amgx_fp32_correction: DEFS = -DGF_AMGX_FP32 -DGF_AMGX_CORRECTION
 build/bench_amgx_fp32: DEFS = -DGF_AMGX_FP32
 
 $(GFRUN_AMGX): tests/gfrun.cu

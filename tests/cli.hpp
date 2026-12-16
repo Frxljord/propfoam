@@ -1,8 +1,6 @@
 // Helpers of the command-line program gfrun.
 #pragma once
-#ifdef GF_AMGX
 #include "../src/amgx_pressure.cuh"
-#endif
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -24,7 +22,6 @@ inline void requireAmgxConfig(const std::string& path)
     if (!std::filesystem::is_regular_file(path)) throw UsageError("AMGX configuration not found: " + path);
 }
 
-#ifdef GF_AMGX
 // AMGX in place of the native solver for every pressure solve of `solver` (Simple or PotentialFlow)
 template <class Solver>
 std::unique_ptr<AmgxPressure> useAmgx(Solver& solver, const Mesh& mesh, const std::string& config, const SolverCtl& ctl)
@@ -34,5 +31,4 @@ std::unique_ptr<AmgxPressure> useAmgx(Solver& solver, const Mesh& mesh, const st
     solver.pressureSolve = [a](const double* d, const double* u, const double* b, double* x, const SolverCtl& c, bool reuse) { return a->solve(d, u, b, x, c, reuse); };
     return amgx;
 }
-#endif
 } // namespace gf::cli

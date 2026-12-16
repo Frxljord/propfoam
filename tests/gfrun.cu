@@ -28,7 +28,7 @@
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--potential [--potential-ubcs] [--potential-p] [--potential-phi] [--potential-backend amgx|native]]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters] [--skin-dir X Y Z]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--potential [--potential-ubcs] [--potential-p] [--potential-phi] [--potential-backend amgx|native]]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters] [--skin-dir X Y Z]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault pressure solver: FP64 AMGX. --p-backend exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
     std::string cs, start = "0", fieldsDir;
@@ -164,11 +164,7 @@ static void applySettings(RunOptions& o, const CaseConfig& cfg)
     o.coloured |= coloured;
     const std::string solver = choice("pressureSolver", {"auto", "default", "amgx", "exact", "chebyshev"});
     if (o.pBackend.empty() && o.amgxConfig.empty() && o.pSmoother.empty()) {
-#ifdef GF_DEFAULT_AMGX
         if (solver == "auto" && !cfg.moving) o.pBackend = "chebyshev";   // a moving mesh: the native GAMG would keep the mesh motion on the CPU
-#else
-        if (solver == "auto") o.pBackend = "chebyshev";
-#endif
         if (solver != "auto" && solver != "default") o.pBackend = solver;
     }
     if (o.pBackend == "chebyshev" || o.pSmoother == "Chebyshev") { if (!o.pPrecision) o.pPrecision = vcycle; }   // the V-cycle entries are for Chebyshev
@@ -183,11 +179,7 @@ static void resolvePressureBackend(RunOptions& o)
     if (backend.empty()) {
         if (!o.amgxConfig.empty()) backend = "amgx";
         else if (!o.pSmoother.empty()) backend = "native";
-#ifdef GF_DEFAULT_AMGX
         else backend = "amgx";
-#else
-        else backend = "native";
-#endif
     }
     if (backend != "amgx" && backend != "exact" && backend != "chebyshev" && backend != "native") throw UsageError("unknown pressure backend: " + backend);
     if ((backend == "amgx" && !o.pSmoother.empty()) || (backend != "amgx" && !o.amgxConfig.empty()))
@@ -203,9 +195,6 @@ static void resolvePressureBackend(RunOptions& o)
     if (o.pPrecision && o.pPrecision != 64 && o.pSmoother != "Chebyshev") throw UsageError("--p-precision 32|16 requires --p-backend chebyshev");
     if (backend == "amgx") {
         if (o.amgxConfig.empty()) o.amgxConfig = defaultAmgxConfig();
-#ifndef GF_AMGX
-        throw UsageError("build gfrun for AMGX support");
-#endif
         requireAmgxConfig(o.amgxConfig);
     }
 }
@@ -215,26 +204,19 @@ static std::string potentialInit(const RunOptions& o, const CaseConfig& cfg)
 {
     if (cfg.transient || cfg.moving) throw UsageError("--potential is for steady cases");
     std::string backend = o.potentialBackend;
-#ifdef GF_AMGX
     if (backend.empty()) backend = "amgx";
-#else
-    if (backend.empty()) backend = "native";
-    if (backend == "amgx") throw UsageError("build gfrun for AMGX support");
-#endif
     if (backend != "amgx" && backend != "native") throw UsageError("unknown --potential-backend: " + backend);
     const auto T0 = std::chrono::steady_clock::now();
     const std::string out = o.cs + "/gf/potential";
     for (const char* name : {"U", "p", "phi", "Phi"}) std::filesystem::remove(out + "/" + name);   // of an earlier run: only this run's fields are read back
     Mesh hm; hm.read(o.cs, "", false);
     PotentialFlow P(hm, o.cs, o.start, o.potentialOpt);
-#ifdef GF_AMGX
     std::unique_ptr<AmgxPressure> amgx;
     if (backend == "amgx") {
         const std::string config = o.amgxConfig.empty() ? defaultAmgxConfig() : o.amgxConfig;
         requireAmgxConfig(config);
         amgx = useAmgx(P, hm, config, P.solPhi);
     }
-#endif
     std::printf("potential flow (%s): %zu MRF zone(s), %d non-orthogonal correctors\n", backend.c_str(), P.zones.size(), P.nNonOrth);
     P.solve();
     P.write(out);
@@ -444,7 +426,6 @@ static int run(int argc, char** argv)
     if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }
     const int forceEvery = cfg.transient ? 1 : o.forceEvery;
     const bool amgxBackend = !o.amgxConfig.empty();
-#ifdef GF_AMGX
     std::unique_ptr<AmgxPressure> amgx;
     if (amgxBackend) {
         amgx = useAmgx(S, hm, o.amgxConfig, cfg.solP);
@@ -453,7 +434,6 @@ static int run(int argc, char** argv)
         std::printf("AMGX pressure backend: %s (whole-iteration CUDA capture disabled)\n", o.amgxConfig.c_str());
         if (cfg.moving) S.onMeshChange = [&] { if (S.gpu) amgx->rebind(S.m); else amgx->rebind(hm); };
     }
-#endif
     S.ofs.coloured = o.coloured;
     const bool assembly32 = o.assembly.any32() && S.enableFast(o.assembly);
     if (cfg.moving) {
@@ -559,9 +539,7 @@ static int run(int argc, char** argv)
     if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, skinFrictionSign, Q, lambda2 unless --post says otherwise
     S.write(finalDir); std::printf("fields written to %s\n", finalDir.c_str());
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }
-#ifdef GF_AMGX
     if (amgx) std::printf("AMGX: %d setups %.6f s | %d solves %.6f s (including vector copies) | %d stale-hierarchy retries\n", amgx->setups, amgx->setupSeconds, amgx->solves, amgx->solveSeconds, amgx->retries);
-#endif
     return 0;
 }
 

@@ -72,7 +72,7 @@ Momentum and turbulence use the native FP64 implementations, except with [`-fast
 | Option | Pressure solver |
 | --- | --- |
 | *(default)* or `--p-backend amgx` | FP64 AMGX: PCG with classical AMG and Chebyshev smoothing |
-| `--p-backend exact` | Native DICGaussSeidel smoothing |
+| `--p-backend exact` | Native DICGaussSeidel smoothing, for exact OpenFOAM regression work |
 | `--p-backend chebyshev` | Native Jacobi-Chebyshev, degree 3, spectral ratio 10 (override with `--cheby-degree`, `--cheby-ratio`) |
 | `--p-backend native` | The case's own solver dictionary |
 
@@ -81,18 +81,6 @@ Momentum and turbulence use the native FP64 implementations, except with [`-fast
 - AMGX options and native smoother controls cannot be mixed. `--p-smoother Chebyshev` selects the native backend.
 - The case's pressure tolerances, maximum iterations, boundary contributions and previous pressure initial guess are preserved.
 - Every AMGX solution is measured against the true FP64 OpenFOAM residual and original `normFactor`. By default a missed criterion prints one warning and the run continues; `--strict-pressure` makes it an error. Non-finite residuals are always an error.
-
-### Without AMGX
-
-`gfrun_exact` is the original native runner, for exact OpenFOAM regression work. It has no AMGX dependency.
-
-```bash
-make build/gfrun_exact
-```
-
-```bash
-build/gfrun_exact CASE --iters 50 --fixed-iters
-```
 
 ## Fastest settings
 
@@ -112,7 +100,7 @@ The precision of each step and the solver choices that go with it are read from 
 | `pressureVcycle` | 64, 32, 16 |
 | `pressureCG`, `pressureGuess`, `pressureCoarseSweeps`, `pressureSolver`, `sweeps` | Solver choices, explained in the file |
 
-`steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. Moving meshes and IDDES always use FP64 assembly, and `gfrun` keeps AMGX for moving meshes.
+`steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. Moving meshes and IDDES always use FP64 assembly, and moving meshes keep AMGX.
 
 The equations, schemes, boundary conditions and convergence criteria are those of the case. Fields, fluxes, matrix diagonals and the residual each solve starts from are always FP64. Steady results differ from the FP64 path by rounding. Transient results also differ within the solver tolerances, because the solvers stop at different points: all velocity components are swept until the last one has converged, and the pressure solver is another one. With tight tolerances and fixed sweep counts the two paths agreed to 6e-7 in thrust. Use `-fp64` for OpenFOAM regression work.
 
@@ -121,7 +109,7 @@ Run time, 2,668,414 cells, RTX PRO 4500 Blackwell, otherwise idle GPU, median of
 | Settings | Steady iteration | Transient step |
 | --- | ---: | ---: |
 | `gfrun -fp64` (AMGX) | 210 ms | 327 ms |
-| `gfrun_exact -fp64 --coloured --p-backend chebyshev` | 140 ms | 348 ms |
+| `gfrun -fp64 --coloured --p-backend chebyshev` | 140 ms | 348 ms |
 | `-fastest` | 42 ms | 107 ms |
 
 Steady: 3 pressure solves per iteration. Transient: Euler, time step 1e-6 s, 1 outer corrector, 2 pressure correctors, 1 non-orthogonal corrector.
@@ -141,7 +129,7 @@ The potential flow is solved from the fields of the start time and written to `C
 | `--potential-ubcs` | Evaluate the `U` boundary conditions before solving (`potentialFoam -initialiseUBCs`). |
 | `--potential-p` | Also solve the Euler pressure and start from it (`-writep`). |
 | `--potential-phi` | Also write the flux and the velocity potential (`-writephi -writePhi`); the run starts from this flux. |
-| `--potential-backend amgx\|native` | AMGX (default), or the case's own solver as OpenFOAM runs it. `gfrun_exact` has only `native`. |
+| `--potential-backend amgx\|native` | AMGX (default), or the case's own solver as OpenFOAM runs it. |
 
 Each of these options implies `--potential`.
 
