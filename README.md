@@ -203,7 +203,7 @@ nonConformalCouples
     {
         patches         (periodicA periodicB);
         transform       rotational;
-        rotationAxis    (0 1 0);
+        rotationAxis    (0 0 1);
         rotationCentre  (0 0 0);
         rotationAngle   180;
     }
@@ -213,7 +213,7 @@ nonConformalCouples
 - The patches are of type `patch`. If they match face for face under the rotation they may have any shape, such as the warped surface between the two blade sectors of a symmetric mesh; otherwise they lie in one plane through the axis and need not match. Their entries in the field files are `zeroGradient`; `gfrun` takes no values from them.
 - The axis must be a coordinate axis and equal to the MRF axis. Steady and transient MRF work; moving meshes do not.
 - `forces.csv` holds the simulated half. Axial force and moment of the rotor are twice it, and `gfrun` prints them at the end.
-- Acoustics includes the rotated half of the surface.
+- Acoustics includes both halves of the surface.
 - A mesh already processed by `createNonConformalCouples` is accepted; its empty `nonConformal*` patches are ignored.
 
 ## Acoustics (Farassat 1A)
