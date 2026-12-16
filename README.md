@@ -54,7 +54,7 @@ build/gfrun CASE --iters 50 --fixed-iters
 
 ### Where the fields go
 
-Every run writes its final fields at the end, in `CASE/<time>` (`CASE/<iteration>` for a steady run), or in `DIR/<time>` with `--out DIR`. Logs and forces go to `CASE/gf`, or to `--out DIR`. So do the intermediate time directories of a transient run. To send the fields elsewhere:
+Every run writes its final fields at the end, in `CASE/<time>` (`CASE/<iteration>` for a steady run), or in `DIR/<time>` with `--out DIR`. Logs, forces and the intermediate time directories of a transient run go to `CASE/gf`, or to `--out DIR`. To send the fields elsewhere:
 
 ```bash
 build/gfrun CASE --fields-dir /scratch/myrun
