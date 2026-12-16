@@ -209,6 +209,7 @@ void PotentialFlow::readFields(const std::string& dir)
         int8_t kind;
         if (t == "fixedValue") kind = BC_FIXED;
         else if (t == "zeroGradient") kind = BC_ZEROGRAD;
+        else if ((t == "fixedFluxPressure" || t == "fixedFluxExtrapolatedPressure") && uFixes[ip]) kind = BC_ZEROGRAD;
         else if (t == "totalPressure") kind = BC_TOTALP;
         else if (t == "inletOutlet") kind = BC_INLETOUTLET;
         else if (t == "calculated") kind = BC_CALC;
