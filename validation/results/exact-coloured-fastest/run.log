@@ -1,0 +1,16 @@
+periodic: periodicPlus <-> periodicMinus, 180 degrees about z: 12494 + 12494 faces -> 12494 coupled faces, unmatched area 0%
+gfrun: 2668414 cells, 8039158 faces | setup (read, geometry, wall distance, upload) 9.82 s
+solvers: p GAMG tol 1e-07 relTol 0.05 | U smoothSolver tol 1e-06 relTol 0.1
+pressure smoother: DICGaussSeidel
+settings <tmp>/settings: coloured sweeps | assembly: momentum 32, pressure 32, turbulence 32 bits | pressure: matrix 32, V-cycle 64 bits
+acoustics (steady MRF): 47704 faces, 19 observers; 20000 Hz, 4 revolutions, after the flow solve
+forces on patch(es): blade
+it  5001     2.18s  Ux 1.39e-03 p 2.27e-06 (it   4) k 1.16e-03 w 1.87e-09 g 1.67e-06  Fz 3.33874 Mz -0.061341
+it  5050    21.41s  Ux 1.29e-03 p 2.19e-06 (it   4) k 8.52e-04 w 1.23e-09 g 1.55e-06  Fz 3.34355 Mz -0.061438
+done: 50 iterations in 21.41 s (428.17 ms/iter)
+half domain: forces.csv holds one half. Full rotor along the z axis: force 6.6871051 N, moment -0.12287657 N m
+fields written to <tmp>/out/5050
+acoustics: GPU observer window 634 of 854 samples (largest delay 0.005851 s)
+acoustics: 183.43 samples per revolution; observer times 0.006 to 0.04265 s written to <tmp>/out/acoustics.csv
+acoustics: OASPL -146.0 to 64.8 dB over 734 samples (fluctuating pressure); levels in <tmp>/out/acoustics_levels.csv/.vtp
+acoustics: 2.419 s total

@@ -1,0 +1,10 @@
+pressureSolver      exact;
+sweeps              coloured;
+pressureAssembly    32;
+pressureMatrix      32;
+pressureVcycle      64;
+pressureCG          off;
+momentumAssembly    32;
+momentumSweeps      32;
+turbulenceAssembly  32;
+turbulenceSweeps    32;

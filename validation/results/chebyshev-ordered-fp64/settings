@@ -1,0 +1,10 @@
+pressureSolver      chebyshev;
+sweeps              ordered;
+pressureAssembly    64;
+pressureMatrix      64;
+pressureVcycle      64;
+pressureCG          off;
+momentumAssembly    64;
+momentumSweeps      64;
+turbulenceAssembly  64;
+turbulenceSweeps    64;

@@ -258,64 +258,71 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 
 ## Performance and accuracy
 
-### Test case
-
-Steady SIMPLEC (`consistent yes`) run of a two-bladed propeller: 1,987,052 cells, frozen-rotor MRF at 685.08 rad/s (6542 rpm), `kOmegaSSTGamma`, 2 non-orthogonal correctors, relaxation p 0.3 / U 0.7. Every run does exactly 10,000 iterations from the same initial fields.
-
-### Hardware and software
+Every combination of pressure backend, sweep order and precision, run for 50 iterations from the same converged solution.
 
 | | |
 | --- | --- |
-| GPU | NVIDIA RTX PRO 4500 Blackwell, 32 GB (driver 595.112.07, CUDA 13.5) |
-| CPU | AMD EPYC 9825, 144 cores / 288 threads |
-| RAM | 498 GiB |
-| OS | Ubuntu 26.04.1 |
-| Reference | OpenFOAM v2512 `simpleFoam`, 48 MPI ranks, `scotch` decomposition, renumbered mesh |
+| Case | Two-bladed propeller, diameter 0.254 m, 6542 rpm. Steady SIMPLEC, frozen-rotor MRF, `kOmegaSSTGamma`, 2 non-orthogonal correctors. Half domain, 2,668,414 cells |
+| Start | Iteration 5000 of a run with Chebyshev pressure and coloured sweeps |
+| GPU | NVIDIA RTX A4000, 16 GB (driver 582.16, CUDA 13.0, WSL2 Ubuntu 22.04) |
 
-`kOmegaSSTGamma` is not part of stock v2512; the reference run loads it from a separate library that is not in this repository.
+The three choices:
 
-### Speed
+- **Pressure:** `amgx`, `exact` or `chebyshev`, see [Pressure backends](#pressure-backends).
+- **Sweeps:** the order of the Gauss-Seidel sweeps of momentum and turbulence, and of the DIC sweeps: OpenFOAM's cell order, or `--coloured`.
+- **Precision:** FP64, or that of [`-fastest`](#fastest-settings). FP32 sweeps need coloured sweeps, so with OpenFOAM order the sweeps stay FP64. The 16-bit V-cycle applies to Chebyshev only.
 
-| Solver | Momentum smoother | Time per iteration | 10,000 iterations | vs OpenFOAM |
-| --- | --- | ---: | ---: | ---: |
-| OpenFOAM, 48 cores | symGaussSeidel | 350 ms | 77.5 min | 1.0x |
-| AMGX (default) | OpenFOAM order | 195.3 ms | 32.5 min | 1.8x |
-| AMGX | coloured | 164.1 ms | 27.4 min | 2.1x |
-| Chebyshev | OpenFOAM order | 159.8 ms | 26.6 min | 2.2x |
-| Chebyshev | coloured | 131.2 ms | 21.9 min | 2.7x |
+### Summary
 
-- GPU figures are the solve time divided by 10,000, without the 6.5 s setup. No other process used the GPU during these four runs.
-- The OpenFOAM figure is the median time per iteration. Its mean was 465 ms (hence 77.5 min) because other jobs loaded the CPU for part of the run. The speed-up column uses the median.
+| Pressure | Sweeps | FP64 [ms/it] | fastest [ms/it] | $C_T$ | $C_Q$ |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AMGX | OpenFOAM order | 484 | 307 | 0.11005 | 0.007936 |
+| AMGX | coloured | 494 | 252 | 0.11002 | 0.007930 |
+| Exact | OpenFOAM order | 1630 | 1454 | 0.11005 | 0.007937 |
+| Exact | coloured | 629 | 390 | 0.11004 | 0.007935 |
+| Chebyshev | OpenFOAM order | 422 | 177 | 0.11008 | 0.007943 |
+| Chebyshev | coloured | 408 | **117** | 0.11004 | 0.007936 |
 
-### Thrust, torque and residuals
+- Times are the median per iteration over iterations 11-50, one run each, without setup.
+- $C_T = T/(\rho n^2 D^4)$ and $C_Q = Q/(\rho n^2 D^5)$ for the full rotor, averaged over the 50 iterations. The same value is obtained with FP64 and with fastest at the digits shown.
 
-![Thrust and torque against iteration](docs/benchmark/forces.png)
+### Thrust and torque
 
-The plots show 3,000 iterations of each run that reached the state with both blade tips low: the end of the two AMGX runs, and Chebyshev restarted from the AMGX solution for this comparison. The table lists the 10,000-iteration runs from the initial fields, where OpenFOAM and Chebyshev ended with one blade tip in a higher-thrust state, worth about 0.1 N. That accounts for the thrust differences; they are not a measure of solver accuracy.
+The plots show four of the twelve runs: exact pressure with OpenFOAM-order sweeps in FP64 and fastest, and AMGX and Chebyshev with coloured sweeps in fastest. Numbers quoted for all twelve runs are from the full set.
 
-| Solver | Thrust [N] | vs OpenFOAM | Torque [N m] | vs OpenFOAM |
-| --- | ---: | ---: | ---: | ---: |
-| OpenFOAM | 7.255 ± 0.002 | | 0.1273 ± 0.0001 | |
-| AMGX | 7.151 ± 0.005 | -1.4% | 0.1299 ± 0.0001 | +2.1% |
-| AMGX, coloured | 7.148 ± 0.013 | -1.5% | 0.1298 ± 0.0003 | +2.0% |
-| Chebyshev | 7.240 ± 0.013 | -0.2% | 0.1278 ± 0.0006 | +0.4% |
-| Chebyshev, coloured | 7.237 ± 0.011 | -0.3% | 0.1278 ± 0.0005 | +0.4% |
 
-Mean ± standard deviation over iterations 8,001-10,000.
+![Thrust and torque coefficients against iteration](validation/figures/coefficients.png)
 
-![Initial residuals against iteration](docs/benchmark/residuals.png)
+- FP64 and fastest lie on top of each other: at every iteration, thrust and torque differ by less than 1 part in a million for the same backend and sweep order.
+- Pressure backend and sweep order change the path slightly. Across all twelve runs the largest spread at any one iteration is 0.16% in thrust and 0.34% in torque, less than the oscillation of a single run over the same 50 iterations (0.6% and 1.2%).
 
-Residuals are 100-iteration rolling medians. A flat residual does not by itself mean settled forces here: in the full runs the forces kept moving long after the residuals levelled off.
+### Residuals
+
+![Initial residuals against iteration](validation/figures/residuals.png)
+
+Initial residuals of each iteration, unsmoothed. Precision has no visible effect. The momentum and k residuals follow the sweep order and are nearly independent of the pressure backend; the p and ω residuals also depend on the pressure backend.
 
 ### Noise
 
-Overall sound pressure level (dB re 20 µPa) at 1.88 m, computed from the final blade pressure. Elevation is measured from the rotor plane (0°, horizontal), positive towards +z.
+![Overall sound pressure level against elevation](validation/figures/noise.png)
 
-![Overall sound pressure level against elevation](docs/benchmark/noise.png)
+Overall sound pressure level at 1.88 m, computed by `gfrun` from the blade pressure at iteration 5050. Elevation is measured from the rotor plane, positive towards +z; the axis (±90°), where steady loading radiates nothing, is not plotted.
 
-The plot shows the runs in the state with both blade tips low: the two AMGX runs, and Chebyshev restarted from the AMGX solution. Their levels agree within 0.2 dB.
+All twelve runs agree within 0.03 dB. FP64 and fastest agree within 0.00001 dB for the same backend and sweep order.
 
-On the axis (±90°) the signal is zero, as expected for steady loading. Computing the noise took 10 s per run (19 observers, 4 revolutions, 3,600 samples per revolution).
+### Reproduce
+
+`CASE` is a steady MRF case solved to iteration 5000, with its rotor axis along z. It is not modified.
+
+```bash
+python3 validation/run.py CASE
+```
+
+```bash
+python3 validation/plot.py
+```
+
+The logs, settings, forces and noise levels of the runs above are in [`validation/results`](validation/results); `run.py` skips combinations that are already there, so move that directory away to run them again. `plot.py` needs matplotlib and [SciencePlots](https://github.com/garrettj403/SciencePlots) (`pip install SciencePlots`), and has the rotor speed and diameter of this case.
 
 ### AMGX accuracy
 
