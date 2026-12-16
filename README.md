@@ -148,15 +148,6 @@ On 10,368-cell MRF cases covering the boundary conditions above, `-initialiseUBC
 
 AMGX stops at a different iterate than GAMG. At loose tolerances (`1e-7`, `relTol 0.01`) `U` on the propeller case differed by up to 0.7% of its maximum; with both converged to `1e-10` the difference was 2e-8.
 
-### Speed
-
-Wall time, one run each, of `potentialFoam` (serial) and of the GPU initialisation when it was a separate program.
-
-| Cells | `potentialFoam` | GPU (AMGX) | GPU (native) |
-| --- | --- | --- | --- |
-| 529,316 | 12 s | 7 s | 33 s (GPU shared with other jobs) |
-| 7,455,096 | 90 s | 17 s | not measured |
-
 ## Turbulence and transition models
 
 | `constant/turbulenceProperties` | Model |
