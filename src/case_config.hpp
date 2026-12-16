@@ -50,6 +50,7 @@ struct CaseConfig {
     bool omegaBlended = false;
     // forces: patch names or regular expressions of the case's forces function objects (empty: the rotating walls)
     double rhoInf = 1.225; std::vector<std::string> forcePatches; std::array<double, 3> CofR{0, 0, 0};
+    std::array<double, 3> dragDir{1, 0, 0};   // forceCoeffs dragDir: the flow direction, used to find the trailing edge (skinFrictionSign)
     // run control
     int endIter = 2000; int writeInterval = 1000;
     // ---- transient (PIMPLE). transient = ddtSchemes default Euler | backward; otherwise steady SIMPLE.

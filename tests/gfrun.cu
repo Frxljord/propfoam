@@ -1,5 +1,5 @@
 // gfrun: run GPU CFD with FP64 AMGX pressure by default.
-// usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--post yPlus,wallShearStress,Q,lambda2|all|none] [--timing] [--quiet] [--coloured]
+// usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--post yPlus,wallShearStress,skinFrictionSign,Q,lambda2|all|none] [--timing] [--quiet] [--coloured]
 //        [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]   (rotating cases)
 //        [--mover precompute|online|background]   mesh positions: all at startup (default), or computed on the
 //        GPU each step, blocking or one step ahead of the solver
@@ -24,12 +24,13 @@
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters] [--skin-dir X Y Z]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
     std::string cs, start = "0", fieldsDir;
     std::vector<std::string> derived;   // --post
     bool postGiven = false;
+    std::array<double, 3> skinDir{0, 0, 0}; bool skinDirGiven = false;   // --skin-dir: direction "towards the trailing edge" for skinFrictionSign
     int iters = -1, forceEvery = 10, probeCell = -1;
     bool strictP = false, timing = false, quiet = false, coloured = false, fixedIters = false, forcePre = false;
     int coarseSweeps = 0; bool pressureCG = false, pressureGuess = false; int pPrecision = 0, sweepsU = 64, sweepsTurb = 64; AssemblyPrecision assembly;   // from the settings file; --p-precision (0: not given)
@@ -53,7 +54,12 @@ static RunOptions parseOptions(int argc, char** argv)
             if (i + 1 >= argc) throw UsageError("missing value for " + a);
             return argv[++i];
         };
-        if (a == "--observer") {
+        if (a == "--skin-dir") {
+            if (i + 3 >= argc) throw UsageError("--skin-dir needs X Y Z");
+            for (double& v : o.skinDir) v = std::stod(argv[++i]);
+            o.skinDirGiven = true;
+        }
+        else if (a == "--observer") {
             if (i + 3 >= argc) throw UsageError("--observer needs X Y Z");
             std::array<double, 3> x;
             for (double& v : x) v = std::stod(argv[++i]);
@@ -389,6 +395,7 @@ static int run(int argc, char** argv)
     const int iters = o.iters >= 0 ? o.iters : cfg.transient ? int(std::llround((cfg.endTime - tStart) / cfg.deltaT)) : cfg.endIter - std::stoi(o.start);
     Simple S(hm, cs, o.start, cfg);
     S.derivedFields = o.derived;
+    if (o.skinDirGiven) { S.skinDir = o.skinDir; S.hasSkinDir = true; }
     if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }
     const int forceEvery = cfg.transient ? 1 : o.forceEvery;
     const bool amgxBackend = !o.amgxConfig.empty();
@@ -504,7 +511,7 @@ static int run(int argc, char** argv)
     if (cfg.transient) std::snprintf(finalName, sizeof finalName, "%.10g", S.time);
     else std::snprintf(finalName, sizeof finalName, "%d", S.iter);
     const std::string finalDir = (o.fieldsDir.empty() ? cs : o.fieldsDir) + "/" + finalName;
-    if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
+    if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, skinFrictionSign, Q, lambda2 unless --post says otherwise
     S.write(finalDir); std::printf("fields written to %s\n", finalDir.c_str());
     if (sound) { sound->finish(); std::printf("acoustics: %.3f s total\n", sound->seconds); }
 #ifdef GF_AMGX

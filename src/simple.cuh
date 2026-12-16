@@ -88,8 +88,9 @@ public:
     void forces(double Fp[3], double Fv[3], double Mp[3], double Mv[3]);
     std::vector<std::string> forcePatchNames;   // the patches forces() sums over, resolved from cfg.forcePatches
     void write(const std::string& dir);
-    // post-processing fields written next to the solution: any of yPlus, wallShearStress, Q, lambda2 (or "all")
+    // post-processing fields written next to the solution: any of yPlus, wallShearStress, skinFrictionSign, Q, lambda2 (or "all")
     std::vector<std::string> derivedFields;
+    std::array<double, 3> skinDir{0, 0, 0}; bool hasSkinDir = false;   // skinFrictionSign: global direction towards the TE (else the TE point from dragDir)
     std::map<std::string, Field> derivedTmp;   // computed by computeDerived(), written and cleared by write()
     void computeDerived();
 
@@ -178,6 +179,7 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void correctNutWall();   // wall-function values of nut after correctNut()
     void correctNut(const double* S2, const double* S2b);
     void selectForcePatches();
+    void warnDecayControl() const;   // kInf/omegaInf that contradict the inflow k/omega
     void addPatchForces(const Patch& patch, double Fp[3], double Fv[3], double Mp[3], double Mv[3]);
     void momentumAndPressure();
     // ---- momentum.cu: UEqn.H

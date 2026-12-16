@@ -94,6 +94,7 @@ void Simple::readFields(const std::string& dir)
         std::vector<double> in(nC, 1.0), b(nB, 1.0); std::vector<int8_t> kd(nB, BC_ZEROGRAD);
         gam.in.upload(in); gam.b.upload(b); gam.kind.upload(kd); gam.hkind = kd;
     }
+    warnDecayControl();
     if (cfg.startRelabelled) relabel();
     // phi: read if present, else fvc::flux(U)
     if (!cfg.moving && std::filesystem::exists(dir + "/phi")) {
@@ -117,6 +118,25 @@ void Simple::readFields(const std::string& dir)
         DM mm = m; const double* ui = U.in; const double* ub = U.b; double* ph = phi;
         forEach(m.nF, [=] __device__(long f) { ph[f] = faceFlux(mm, f, ui, ub); });
     }
+}
+
+// decayControl holds the free stream at (kInf, omegaInf) whatever the inflow carries: with other inletValues the flow
+// relaxes to the ambient values within about 1/(beta omegaInf), and the case runs at the turbulence level of kInf
+void Simple::warnDecayControl() const
+{
+    if (!cfg.decayControl) return;
+    const auto check = [&](const Field& f, double inf, const char* name, const char* infName) {
+        const auto ref = f.ref.download();
+        for (const auto& pp : hm.patches) {
+            if (isNccPatch(pp.name) || pp.size == 0 || f.hkind[pp.bstart] != BC_INLETOUTLET) continue;
+            const double v = ref[pp.bstart];
+            if (std::fabs(v - inf) <= 0.01 * std::fabs(inf)) continue;
+            std::fprintf(stderr, "WARNING: decayControl: %s = %g but %s inletValue on %s is %g; the free stream will relax to %s, not to the inflow value\n",
+                         infName, inf, name, pp.name.c_str(), v, infName);
+            return;
+        }
+    };
+    check(k, cfg.kInf, "k", "kInf"); check(omega, cfg.omegaInf, "omega", "omegaInf");
 }
 
 // ===================================================================== forces / output
@@ -229,6 +249,10 @@ __device__ static inline void vortexCriteria(const double* g, double& Q, double&
 //                   gradient of grad(U) per gradSchemes, snGrad(U) = deltaCoeffs (U_wall - U_cell); kinematic
 //  yPlus:           nutWallFunction patches: nutw.yPlus() -- nutLowRe: y sqrt(nu |snGrad U|) / nu, nutUSpalding: y uTau / nu;
 //                   other walls: y sqrt(nuEff |snGrad U|) / nu; y is the nearWallDist (Mesh::nearWallY)
+//  skinFrictionSign: +1 where the friction on the wall (-wallShearStress) points along the surface towards the trailing edge, -1 against
+//                   it (reversed flow), 0 off the walls. The trailing edge is the wall face centre furthest along the forceCoeffs
+//                   dragDir; the local direction is (xTE - xFace) projected onto the surface tangent plane. With skinDir set
+//                   (gfrun --skin-dir X Y Z) the local direction is that vector projected onto the tangent plane instead
 //  Q:               1/2 (tr(g)^2 - tr(g & g)) of grad(U), boundary values from the boundary gradient
 // lambda2 (middle eigenvalue of symm(g)^2 + skew(g)^2) is not an OpenFOAM function object here. All are zero off the walls
 // (Q, lambda2 excepted).
@@ -237,17 +261,32 @@ void Simple::computeDerived()
     derivedTmp.clear();
     if (derivedFields.empty()) return;
     const auto want = [&](const char* n) { for (auto& d : derivedFields) if (d == n || d == "all") return true; return false; };
-    for (auto& d : derivedFields) if (d != "all" && d != "yPlus" && d != "wallShearStress" && d != "Q" && d != "lambda2")
-        throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, Q, lambda2, all)");
+    for (auto& d : derivedFields) if (d != "all" && d != "yPlus" && d != "wallShearStress" && d != "skinFrictionSign" && d != "Q" && d != "lambda2")
+        throw std::runtime_error("unknown derived field '" + d + "' (yPlus, wallShearStress, skinFrictionSign, Q, lambda2, all)");
     const int nC = m.nC, nB = m.nB, nF = m.nF, nI = m.nI;
     gradField(U, wk1, fTmp3);
     const double *gi = wk1, *gb = fTmp3, *nb = nut.b, *ui = U.in, *ub = U.b, *sfp = dmesh.Sf.p, *msf = dmesh.magSf.p, *dcp = dmesh.dc.p, *ywall = dmesh.nwy.p;
     const int* own = dmesh.own.p; const int8_t* nk = nut.kind;
     const double nu = cfg.nu, kap = cfg.nutKappa, E = cfg.nutE;
-    if (want("wallShearStress") || want("yPlus")) {
+    if (want("wallShearStress") || want("yPlus") || want("skinFrictionSign")) {
         Field& w = derivedTmp["wallShearStress"]; w.alloc(3, nC, nB);
         Field& yp = derivedTmp["yPlus"]; yp.alloc(1, nC, nB);
         double *wb = w.b, *yb = yp.b;
+        const bool wantSign = want("skinFrictionSign");
+        Field& sg = derivedTmp["skinFrictionSign"]; sg.alloc(1, nC, nB);
+        double *sb = sg.b; const double* cfp = dmesh.Cf.p;
+        double xTE[3] = {0, 0, 0};
+        if (wantSign && !hasSkinDir) {   // trailing edge: the wall face centre furthest along the flow direction
+            const auto cf = dmesh.Cf.download(); const auto yw = dmesh.nwy.download();
+            const auto& dd = cfg.dragDir; double best = -1e300;
+            for (int j = 0; j < nB; ++j) {
+                if (!(yw[j] > 0)) continue;
+                const long f = nI + j; const double s = cf[f] * dd[0] + cf[nF + f] * dd[1] + cf[2 * nF + f] * dd[2];
+                if (s > best) { best = s; for (int d = 0; d < 3; ++d) xTE[d] = cf[d * nF + f]; }
+            }
+        }
+        const double te0 = xTE[0], te1 = xTE[1], te2 = xTE[2];
+        const bool useDir = hasSkinDir; const double sd0 = skinDir[0], sd1 = skinDir[1], sd2 = skinDir[2];
         forEach(nB, [=] __device__(long j) {
             const double y = ywall[j];
             if (!(y > 0)) return;
@@ -267,12 +306,22 @@ void Simple::computeDerived()
                 for (int i = 0; i < 3; ++i) a += n[i] * (t[3 * d + i] - (i == d ? (2.0 / 3.0) * tr : 0.0));
                 wb[d * nB + j] = nuEff * (a + sn[d]);
             }
+            if (wantSign) {
+                double dv[3] = {te0 - cfp[f], te1 - cfp[nF + f], te2 - cfp[2 * nF + f]};
+                if (useDir) { dv[0] = sd0; dv[1] = sd1; dv[2] = sd2; }
+                const double dn = dv[0] * n[0] + dv[1] * n[1] + dv[2] * n[2];
+                double tw = 0, tl = 0;
+                for (int d = 0; d < 3; ++d) { dv[d] -= dn * n[d]; tl += dv[d] * dv[d]; tw += wb[d * nB + j] * dv[d]; }
+                tw = -tw;   // the friction on the wall; wallShearStress is the stress on the fluid
+                sb[j] = tl > 0 ? (tw > 0 ? 1.0 : tw < 0 ? -1.0 : 0.0) : 0.0;
+            }
             if (nk[j] == BC_NUTLOWRE) yb[j] = y * sqrt(nu * magSn) / nu;
             else if (nk[j] == BC_NUTSPALDING) yb[j] = y * spaldingUTau(nb[j], nu, y, magUp, magSn, kap, E) / nu;
             else yb[j] = y * sqrt(nuEff * magSn) / nu;
         });
         if (!want("wallShearStress")) derivedTmp.erase("wallShearStress");
         if (!want("yPlus")) derivedTmp.erase("yPlus");
+        if (!wantSign) derivedTmp.erase("skinFrictionSign");
     }
     if (want("Q") || want("lambda2")) {
         Field& q = derivedTmp["Q"]; q.alloc(1, nC, nB);
@@ -310,7 +359,7 @@ void Simple::write(const std::string& dir)
     out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); if (cfg.transition) out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
     for (auto& [name, f] : derivedTmp)
         out(f, name.c_str(), name == "wallShearStress" ? "volVectorField" : "volScalarField",
-            name == "wallShearStress" ? "[0 2 -2 0 0 0 0]" : name == "yPlus" ? "[0 0 0 0 0 0 0]" : "[0 0 -2 0 0 0 0]");
+            name == "wallShearStress" ? "[0 2 -2 0 0 0 0]" : name == "yPlus" || name == "skinFrictionSign" ? "[0 0 0 0 0 0 0]" : "[0 0 -2 0 0 0 0]");
     derivedTmp.clear();
     if (cfg.iddes) {   // diagnostics (not read back): RANS weight (zero until the first step) and filter width
         // boundary faces are last in hm.owner; on a moving mesh pp.start follows the device numbering, hm.owner does not
