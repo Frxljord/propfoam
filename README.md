@@ -276,13 +276,11 @@ Output goes to `OUT/acoustics.csv`: `time_s`, then thickness, loading and total 
 | Moving mesh | Positions, normals and areas from the current mesh; velocity `omega x r` |
 | Steady MRF | After the solve, the final blade pressure is rotated at the MRF rate |
 | Transient MRF | The same rotation applied to the pressure of each sample |
-| No rotation (transient) | Fixed-surface formulation |
 
 ### Behaviour to expect
 
 - Delays are the physical `r/c`, so observer samples before the first arrival are zero. In transient runs the signal is complete only after the largest delay has passed (printed at startup).
-- The very first samples include the startup derivative.
-- GPU memory is bounded: only observer samples within the largest delay (plus one write interval) are held, in addition to per-face state and 40 bytes per planned sample of time tables.
+- GPU memory is bounded: only observer samples within the largest delay (plus one write interval) are held.
 - Acoustic history is not carried over a restart.
 
 ## Performance and accuracy
