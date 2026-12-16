@@ -1,4 +1,4 @@
-// Shared by the command-line programs gfrun and gfpotential.
+// Helpers of the command-line program gfrun.
 #pragma once
 #ifdef GF_AMGX
 #include "../src/amgx_pressure.cuh"

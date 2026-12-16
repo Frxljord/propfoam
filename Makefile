@@ -9,7 +9,7 @@ LDCUDA := -L$(CUDA)/lib -Xlinker -rpath=$(CUDA)/lib -lgomp
 HOST_SRC := src/foam_io.cpp src/mesh.cpp src/periodic.cpp src/ncc.cpp src/mover.cpp src/case_dict.cpp src/case_config.cpp
 HOST_OBJ := $(HOST_SRC:src/%.cpp=build/%.o)
 
-all: build/test_mesh build/libgf.a build/gfrun build/gfpotential
+all: build/test_mesh build/libgf.a build/gfrun
 
 build/%.o: src/%.cpp src/*.hpp
 	@mkdir -p build
@@ -36,9 +36,8 @@ NATIVE_TESTS := $(addprefix build/,test_twin test_solvers bench_ldu test_chebysh
 $(NATIVE_TESTS): build/%: tests/%.cu build/libgf.a
 	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
 
-# the flow solver (gfrun) and the potentialFoam twin that initialises steady cases (gfpotential), with AMGX by
-# default; the _exact builds use the native solvers only
-build/gfrun_exact build/gfpotential_exact: build/%_exact: tests/%.cu tests/cli.hpp build/libgf.a Makefile
+# the flow solver (gfrun), with AMGX by default; gfrun_exact uses the native solvers only
+build/gfrun_exact: build/%_exact: tests/%.cu tests/cli.hpp build/libgf.a Makefile
 	$(NVCC) $(NVFLAGS) $< build/libgf.a -o $@ $(LDCUDA)
 
 AMGX ?= $(CURDIR)/third_party/AMGX
@@ -49,16 +48,14 @@ GFRUN_AMGX := build/gfrun build/gfrun_amgx build/gfrun_amgx_fp32 build/gfrun_amg
 $(GFRUN_AMGX): DEFS = -DGF_AMGX -DGF_DEFAULT_AMGX
 build/gfrun_amgx_fp32: DEFS += -DGF_AMGX_FP32
 build/gfrun_amgx_fp32_correction: DEFS += -DGF_AMGX_FP32 -DGF_AMGX_CORRECTION
-build/gfpotential: DEFS = -DGF_AMGX
 build/bench_amgx_fp32: DEFS = -DGF_AMGX_FP32
 
 $(GFRUN_AMGX): tests/gfrun.cu
-build/gfpotential: tests/gfpotential.cu
 build/bench_amgx build/bench_amgx_fp32: tests/bench_amgx.cu
-build/gfrun build/gfpotential: configs/amgx_pressure_fp64.json
-$(GFRUN_AMGX) build/gfpotential: src/amgx_pressure.cuh tests/cli.hpp
+build/gfrun: configs/amgx_pressure_fp64.json
+$(GFRUN_AMGX): src/amgx_pressure.cuh tests/cli.hpp
 
-$(GFRUN_AMGX) build/gfpotential build/bench_amgx build/bench_amgx_fp32: build/libgf.a Makefile
+$(GFRUN_AMGX) build/bench_amgx build/bench_amgx_fp32: build/libgf.a Makefile
 	$(NVCC) $(NVFLAGS) $(DEFS) -I$(AMGX)/include $(filter tests/%.cu,$^) build/libgf.a -o $@ $(AMGX_LINK)
 
 build/test_amgx_cheby4: tests/test_amgx_cheby4.cpp Makefile

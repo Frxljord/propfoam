@@ -30,12 +30,16 @@ static int8_t bcKindFor(const std::string& field, const std::string& t)
     throw std::runtime_error("unsupported boundary condition " + t + " for " + field);
 }
 
-void Simple::readFields(const std::string& dir)
+void Simple::readFields(const std::string& dir, const std::string& initDir)
 {
+    auto path = [&](const std::string& name) {
+        const bool init = !initDir.empty() && (name == "U" || name == "p" || name == "phi") && std::filesystem::exists(initDir + "/" + name);
+        return (init ? initDir : dir) + "/" + name;
+    };
     const int nC = m.nC, nB = m.nB;
     const std::vector<PatchInfo> pinfo = fieldPatches(hm);
     auto load = [&](Field& F, const std::string& name) {
-        VolFieldData d = readVolField(dir + "/" + name, nC, pinfo, F.nComp);
+        VolFieldData d = readVolField(path(name), nC, pinfo, F.nComp);
         bcDicts[name] = d.patches;
         const int nc = F.nComp;
         const std::vector<double> in = toComponentMajor(d.internal, nC, nc);
@@ -96,9 +100,10 @@ void Simple::readFields(const std::string& dir)
     }
     warnDecayControl();
     if (cfg.startRelabelled) relabel();
-    // phi: read if present, else fvc::flux(U)
-    if (!cfg.moving && std::filesystem::exists(dir + "/phi")) {
-        Dict d = parseDictFile(dir + "/phi");
+    // phi: read if present, else fvc::flux(U). With initDir, a phi of the start directory does not belong to U.
+    const std::string phiFile = (initDir.empty() ? dir : initDir) + "/phi";
+    if (!cfg.moving && std::filesystem::exists(phiFile)) {
+        Dict d = parseDictFile(phiFile);
         std::vector<double> ph(m.nF, 0.0);
         const Periodic& per = hm.periodic;
         auto in = fieldEntry(d.at("internalField"), m.nI - long(per.pieces.size()), 1);

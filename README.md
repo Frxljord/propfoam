@@ -53,6 +53,8 @@ build/gfrun CASE --iters 50 --fixed-iters
 
 `build/gfrun --help` lists the options.
 
+`gfrun` leaves an empty `case.foam` in the case directory; open it in ParaView.
+
 ### Where the fields go
 
 Logs and forces always go to `CASE/gf`. The final fields are written to `CASE/<time>` (`CASE/<iteration>` for a steady run), and the intermediate time directories of a transient run to `CASE/gf/<time>`. To write the time directories elsewhere:
@@ -126,37 +128,27 @@ Steady: 3 pressure solves per iteration. Transient: Euler, time step 1e-6 s, 1 o
 
 ## Potential flow initialisation
 
-`gfpotential` is OpenFOAM v2512 `potentialFoam` with MRF, for initialising steady cases.
+`--potential` starts a steady run from potential flow with MRF, as OpenFOAM v2512 `potentialFoam` computes it:
 
 ```bash
-make build/gfpotential
+build/gfrun CASE --potential
 ```
 
-```bash
-build/gfpotential CASE
-```
-
-```bash
-build/gfrun CASE
-```
-
-As `potentialFoam` does, it overwrites `U` in the start time directory; keep a copy of `0/`, or use `--write DIR`.
+The potential flow is solved from the fields of the start time and written to `CASE/gf/potential`; the run reads `U` from there. Unlike `potentialFoam`, it does not overwrite `U` in the start time directory. A `phi` in the start time directory is not used.
 
 | Option | Meaning |
 | --- | --- |
-| `-initialiseUBCs` | Evaluate the `U` boundary conditions before solving. |
-| `-writep` | Also solve and write the Euler pressure. |
-| `-writephi`, `-writePhi` | Also write the flux and the velocity potential. |
-| `-pName NAME` | Name of the pressure field. |
-| `--start T`, `--write DIR` | Input time (default from `controlDict`) and output directory. |
-| `--p-backend amgx\|native` | AMGX (default), or the case's own solver as OpenFOAM runs it. |
+| `--potential-ubcs` | Evaluate the `U` boundary conditions before solving (`potentialFoam -initialiseUBCs`). |
+| `--potential-p` | Also solve the Euler pressure and start from it (`-writep`). |
+| `--potential-phi` | Also write the flux and the velocity potential (`-writephi -writePhi`); the run starts from this flux. |
+| `--potential-backend amgx\|native` | AMGX (default), or the case's own solver as OpenFOAM runs it. `gfrun_exact` has only `native`. |
 
-`build/gfpotential_exact` is the same tool without AMGX.
+Each of these options implies `--potential`.
 
 ### Case setup
 
-- `fvSolution`: a `solvers/Phi` entry, and optionally `potentialFlow { nNonOrthogonalCorrectors N; }`. Without a `Phi` entry, `potentialFoam` stops; `gfpotential` uses the `p` entry with `relTol 0` and says so.
-- `-writep` needs `divSchemes/div(div(phi,U)) Gauss linear;`, as in OpenFOAM.
+- `fvSolution`: a `solvers/Phi` entry, and optionally `potentialFlow { nNonOrthogonalCorrectors N; }`. Without a `Phi` entry, `potentialFoam` stops; `--potential` uses the `p` entry with `relTol 0` and says so.
+- `--potential-p` needs `divSchemes/div(div(phi,U)) Gauss linear;`, as in OpenFOAM.
 - MRF: any number of zones, with `nonRotatingPatches` and constant `omega`.
 - Boundary conditions for `U`: `fixedValue`, `noSlip`, `movingWallVelocity`, `zeroGradient`, `inletOutlet`, `pressureInletOutletVelocity`, `calculated`. For `p`: `fixedValue`, `zeroGradient`, `totalPressure`, `inletOutlet`, `calculated`.
 - Not supported: parallel runs, `-region`, `-withFunctionObjects`. `PhiRefPoint` / `pRefPoint` take the cell with the nearest centre.
@@ -164,15 +156,15 @@ As `potentialFoam` does, it overwrites `U` in the start time directory; keep a c
 
 ### Agreement with OpenFOAM
 
-On 10,368-cell MRF cases covering the boundary conditions above, `-initialiseUBCs`, `-writep`, a closed domain and least-squares gradients, `--p-backend native` matched `U`, `Phi`, `p` and `phi` of `potentialFoam` to a relative 5e-14 or better. On a 529,316-cell propeller case it matched to 1e-12 at the case's own tolerances.
+On 10,368-cell MRF cases covering the boundary conditions above, `-initialiseUBCs`, `-writep`, a closed domain and least-squares gradients, `--potential-backend native` matched `U`, `Phi`, `p` and `phi` of `potentialFoam` to a relative 5e-14 or better. On a 529,316-cell propeller case it matched to 1e-12 at the case's own tolerances.
 
 AMGX stops at a different iterate than GAMG. At loose tolerances (`1e-7`, `relTol 0.01`) `U` on the propeller case differed by up to 0.7% of its maximum; with both converged to `1e-10` the difference was 2e-8.
 
 ### Speed
 
-Wall time, one run each. `potentialFoam` was serial.
+Wall time, one run each, of `potentialFoam` (serial) and of the GPU initialisation when it was a separate program.
 
-| Cells | `potentialFoam` | `gfpotential` (AMGX) | `gfpotential` (native) |
+| Cells | `potentialFoam` | GPU (AMGX) | GPU (native) |
 | --- | --- | --- | --- |
 | 529,316 | 12 s | 7 s | 33 s (GPU shared with other jobs) |
 | 7,455,096 | 90 s | 17 s | not measured |

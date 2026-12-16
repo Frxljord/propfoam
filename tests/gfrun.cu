@@ -8,6 +8,9 @@
 // -fastest, -fp64: the precision of each step and the solver choices of configs/fastest or configs/fp64; --settings FILE: those of FILE.
 // --p-precision 64|32|16: matrix coefficients of the Chebyshev V-cycle (src/mixedmg.cuh).
 // --p-backend amgx|exact|chebyshev; --amgx-config CONFIG overrides the bundled config.
+// --potential (steady): first solves potential flow with MRF, as OpenFOAM v2512 potentialFoam, and starts from its U. It is written to
+// CASE/gf/potential; the start time directory is not changed. --potential-ubcs, --potential-p, --potential-phi: potentialFoam's -initialiseUBCs,
+// -writep, and -writephi -writePhi. --potential-backend amgx|native. Each of these implies --potential.
 // Writes CASE/gf/{log.csv,forces.csv} and, at the end, OpenFOAM fields in CASE/<time>.
 // --fields-dir DIR puts the time directories in DIR/<time> (transient: every write time and the end; steady: the final iteration)
 // instead, with links to the case's constant/ and system/ so that DIR opens in ParaView and can be restarted.
@@ -16,6 +19,7 @@
 //   [--acoustic-revs N (steady MRF)] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump]
 #include "../src/simple.cuh"
 #include "../src/acoustics.cuh"
+#include "../src/potential.cuh"
 #include "cli.hpp"
 #include <cmath>
 #include <fstream>
@@ -24,7 +28,7 @@
 using namespace gf;
 using namespace gf::cli;
 
-static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters] [--skin-dir X Y Z]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
+static const char* const USAGE = "usage: gfrun CASE [--start T] [--iters N] [--fields-dir DIR] [--timing] [--quiet] [--coloured] [--strict-pressure]\n       [--potential [--potential-ubcs] [--potential-p] [--potential-phi] [--potential-backend amgx|native]]\n       [-fastest | -fp64 | --settings FILE] [--p-backend amgx|exact|chebyshev] [--p-precision 64|32|16] [--amgx-config CONFIG] [--force-patch NAME ...]\n       [--deg-per-step D] [--preprocess-again] [--of13-image IMAGE]\n       [--mover precompute|online|background]\n       [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters] [--skin-dir X Y Z]\n       [--acoustic-freq HZ --observer X Y Z ... [--acoustic-patch NAME] [--sound-speed C] [--acoustic-revs N] [--acoustic-write-every SAMPLES] [--acoustic-bdf2] [--acoustic-dump] [--acoustic-vtk|--no-acoustic-vtk]] [--no-acoustics]\nSteady MRF runs predict noise by default (100 observers on the half sphere of radius 1.88 m on the x >= 0 side, 20 kHz) unless --no-acoustics.\nDefault build: FP64 AMGX pressure. gfrun_exact: native OpenFOAM pressure algorithm.\n";
 
 struct RunOptions {
     std::string cs, start = "0", fieldsDir;
@@ -42,6 +46,9 @@ struct RunOptions {
     std::vector<std::string> forcePatches;
     AcousticOptions acoustic;
     bool noAcoustics = false;   // --no-acoustics: skip the default steady-MRF acoustics
+    bool potential = false;     // --potential: start from potential flow
+    PotentialOptions potentialOpt;
+    std::string potentialBackend;
 };
 
 static RunOptions parseOptions(int argc, char** argv)
@@ -80,6 +87,11 @@ static RunOptions parseOptions(int argc, char** argv)
         else if (a == "--fields-dir") o.fieldsDir = value();
         else if (a == "--post") { o.postGiven = true; std::stringstream ss(value()); std::string n; while (std::getline(ss, n, ',')) if (!n.empty() && n != "none") o.derived.push_back(n); }
         else if (a == "--timing") o.timing = true;
+        else if (a == "--potential") o.potential = true;
+        else if (a == "--potential-ubcs") o.potential = o.potentialOpt.initialiseUBCs = true;
+        else if (a == "--potential-p") o.potential = o.potentialOpt.writep = true;
+        else if (a == "--potential-phi") o.potential = o.potentialOpt.writephi = o.potentialOpt.writePhi = true;
+        else if (a == "--potential-backend") { o.potential = true; o.potentialBackend = value(); }
         else if (a == "--strict-pressure") o.strictP = true;
         else if (a == "--coloured") o.coloured = true;
         else if (a == "-fastest" || a == "--fastest" || a == "-fp64" || a == "--fp64" || a == "--settings") {
@@ -196,6 +208,38 @@ static void resolvePressureBackend(RunOptions& o)
 #endif
         requireAmgxConfig(o.amgxConfig);
     }
+}
+
+// --potential: potential flow from the fields of the start time, written to CASE/gf/potential, which is returned.
+static std::string potentialInit(const RunOptions& o, const CaseConfig& cfg)
+{
+    if (cfg.transient || cfg.moving) throw UsageError("--potential is for steady cases");
+    std::string backend = o.potentialBackend;
+#ifdef GF_AMGX
+    if (backend.empty()) backend = "amgx";
+#else
+    if (backend.empty()) backend = "native";
+    if (backend == "amgx") throw UsageError("build gfrun for AMGX support");
+#endif
+    if (backend != "amgx" && backend != "native") throw UsageError("unknown --potential-backend: " + backend);
+    const auto T0 = std::chrono::steady_clock::now();
+    const std::string out = o.cs + "/gf/potential";
+    for (const char* name : {"U", "p", "phi", "Phi"}) std::filesystem::remove(out + "/" + name);   // of an earlier run: only this run's fields are read back
+    Mesh hm; hm.read(o.cs, "", false);
+    PotentialFlow P(hm, o.cs, o.start, o.potentialOpt);
+#ifdef GF_AMGX
+    std::unique_ptr<AmgxPressure> amgx;
+    if (backend == "amgx") {
+        const std::string config = o.amgxConfig.empty() ? defaultAmgxConfig() : o.amgxConfig;
+        requireAmgxConfig(config);
+        amgx = useAmgx(P, hm, config, P.solPhi);
+    }
+#endif
+    std::printf("potential flow (%s): %zu MRF zone(s), %d non-orthogonal correctors\n", backend.c_str(), P.zones.size(), P.nNonOrth);
+    P.solve();
+    P.write(out);
+    std::printf("potential flow written to %s in %.2f s\n\n", out.c_str(), secondsSince(T0));
+    return out;
 }
 
 // Rotating case: sets the time step from the angle per step, prepares the sliding mesh and moves it (and the
@@ -382,6 +426,7 @@ static int run(int argc, char** argv)
     resolvePressureBackend(o);
     if (!o.fieldsDir.empty()) prepareFieldsDir(o.fieldsDir, cs);   // before the solve: an unusable directory fails here
     if (!o.forcePatches.empty()) cfg.forcePatches = o.forcePatches;
+    const std::string initDir = o.potential ? potentialInit(o, cfg) : "";
     Mesh hm; hm.read(cs, cfg.zone);
     if (cfg.moving && hm.periodic.on) throw UsageError("periodic half domain: moving meshes are not supported (MRF only)");
     SlidingMesh sliding;
@@ -393,7 +438,7 @@ static int run(int argc, char** argv)
     for (SolverCtl* c : {&cfg.solK, &cfg.solKFinal, &cfg.solOmega, &cfg.solOmegaFinal, &cfg.solGamma, &cfg.solGammaFinal}) c->sweepPrecision = o.sweepsTurb;
     applyPressureOptions(o, cfg);
     const int iters = o.iters >= 0 ? o.iters : cfg.transient ? int(std::llround((cfg.endTime - tStart) / cfg.deltaT)) : cfg.endIter - std::stoi(o.start);
-    Simple S(hm, cs, o.start, cfg);
+    Simple S(hm, cs, o.start, cfg, initDir);
     S.derivedFields = o.derived;
     if (o.skinDirGiven) { S.skinDir = o.skinDir; S.hasSkinDir = true; }
     if (cfg.moving) { S.enableMotion(sliding, hm); S.position = startPosition; }

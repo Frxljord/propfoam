@@ -66,7 +66,7 @@ private:
 
 class Simple {
 public:
-    Simple(const Mesh& mesh, const std::string& caseDir, const std::string& startTime, const CaseConfig& cfg);
+    Simple(const Mesh& mesh, const std::string& caseDir, const std::string& startTime, const CaseConfig& cfg, const std::string& initDir = "");
     ~Simple();
     void iterate();                         // one SIMPLE iteration, or one PIMPLE time step if cfg.transient
     // ---- transient / moving mesh. For a moving case construct Simple on a mesh already stitched at the start
@@ -172,7 +172,7 @@ public:
     void ddt(Matrix& M, int nComp, const double* old, const double* oldOld, const double* old3);
 
 public:  // (extended __device__ lambdas require public enclosing functions)
-    void readFields(const std::string& dir);
+    void readFields(const std::string& dir, const std::string& initDir);   // initDir (if not empty): U, and p and phi where present, come from it
     // boundary-condition dictionaries read with each field; write() keeps them so output is restartable
     std::map<std::string, std::map<std::string, PatchFieldData>> bcDicts;
     void correctNutInitial();

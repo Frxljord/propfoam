@@ -205,7 +205,7 @@ void Simple::bound(Field& F, double lower)
 }
 
 // ===================================================================== construction / fields
-Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& startTime, const CaseConfig& c)
+Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& startTime, const CaseConfig& c, const std::string& initDir)
     : hm(mesh), cfg(c), ls((dmesh.upload(mesh), dmesh.view)), ofs(mesh)
 {
     m = dmesh.view;
@@ -230,7 +230,7 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
     allocMeshArrays();
     phi.alloc(nF);
     selectForcePatches();
-    readFields(caseDir + "/" + startTime);
+    readFields(caseDir + "/" + startTime, initDir);
     // wall distance field: wall fixedValue, other patches zeroGradient
     {
         yF.in.upload(hm.y); yF.b.upload(hm.yB);
