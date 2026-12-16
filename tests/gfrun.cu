@@ -6,8 +6,8 @@
 //        [--p-smoother Chebyshev] [--cheby-degree N] [--cheby-ratio R] [--fixed-iters]
 // Optional --probe-cell ID writes per-iteration cell values to OUT/probe.csv.
 // --p-backend amgx|exact|chebyshev; --amgx-config CONFIG overrides the bundled config.
-// Writes CASE/gf/{log.csv,forces.csv} and, with --write, OpenFOAM fields at the end.
-// --fields-dir DIR puts the time directories in DIR/<time> (transient: every write time; steady: the final iteration)
+// Writes CASE/gf/{log.csv,forces.csv} and, at the end, OpenFOAM fields in CASE/<time> (OUT/<time> with --out; see --write, --fields-dir).
+// --fields-dir DIR puts the time directories in DIR/<time> (transient: every write time and the end; steady: the final iteration)
 // instead of OUT, with links to the case's constant/ and system/ so that DIR opens in ParaView and can be restarted.
 // In-situ Farassat 1A (src/acoustics.cuh), writes OUT/acoustics.csv:
 //   --acoustic-freq HZ --observer X Y Z [--observer ...] [--acoustic-patch NAME ...] [--sound-speed C]
@@ -429,13 +429,12 @@ static int run(int argc, char** argv)
     }
     if (o.timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
     std::vector<std::string> finalDirs;
-    if (!o.writeDir.empty()) {
-        char name[64];
-        if (cfg.transient) std::snprintf(name, sizeof name, "%.10g", S.time);
-        else std::snprintf(name, sizeof name, "%d", S.iter);
-        finalDirs.push_back(writeTarget(o.writeDir, name));
-    }
-    if (!o.fieldsDir.empty() && !cfg.transient) finalDirs.push_back(o.fieldsDir + "/" + std::to_string(S.iter));
+    char finalName[64];
+    if (cfg.transient) std::snprintf(finalName, sizeof finalName, "%.10g", S.time);
+    else std::snprintf(finalName, sizeof finalName, "%d", S.iter);
+    if (!o.writeDir.empty()) finalDirs.push_back(writeTarget(o.writeDir, finalName));
+    if (!o.fieldsDir.empty()) finalDirs.push_back(o.fieldsDir + "/" + finalName);
+    if (finalDirs.empty()) finalDirs.push_back((o.outDir.empty() ? cs : o.outDir) + "/" + finalName);   // --out keeps concurrent runs apart
     for (const auto& dir : finalDirs) {
         if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
         S.write(dir); std::printf("fields written to %s\n", dir.c_str());

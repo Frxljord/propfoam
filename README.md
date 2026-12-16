@@ -54,7 +54,7 @@ build/gfrun CASE --iters 50 --fixed-iters
 
 ### Where the fields go
 
-Logs and forces go to `CASE/gf`, or to `--out DIR`. So do the time directories of a transient run, unless you send them elsewhere:
+Every run writes its final fields at the end, in `CASE/<time>` (`CASE/<iteration>` for a steady run), or in `DIR/<time>` with `--out DIR`. Logs and forces go to `CASE/gf`, or to `--out DIR`. So do the intermediate time directories of a transient run. To send the fields elsewhere:
 
 ```bash
 build/gfrun CASE --fields-dir /scratch/myrun
@@ -62,7 +62,7 @@ build/gfrun CASE --fields-dir /scratch/myrun
 
 | Option | Fields |
 | --- | --- |
-| `--fields-dir DIR` | `DIR/<time>` at every write time of a transient run; `DIR/<iteration>` at the end of a steady run. |
+| `--fields-dir DIR` | `DIR/<time>` at every write time and at the end of a transient run; `DIR/<iteration>` at the end of a steady run. |
 | `--write DIR` | The final fields, directly in `DIR`. Without `--fields-dir`, also the time directories of a transient run. If `DIR` is named `fields`, it is replaced by the time or iteration (`--write CASE/fields` writes `CASE/5000`), so that ParaView reads it. |
 
 `DIR` is created if needed. `--fields-dir` also links the case's `constant` and `system` there, so `DIR/case.foam` opens in ParaView and `build/gfrun DIR --start TIME` restarts from it. The links stop working if the case is moved or deleted. Use a different directory for each run: fields of the same time are overwritten.
