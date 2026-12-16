@@ -296,6 +296,14 @@ static void prepareFieldsDir(const std::string& dir, const std::string& cs)
     std::ofstream(dir + "/case.foam", std::ios::app);
 }
 
+// --write .../fields: the directory is named after the time instead, as ParaView finds time steps by directory name
+static std::string writeTarget(const std::string& dir, const std::string& time)
+{
+    std::filesystem::path p(dir);
+    if (!p.has_filename()) p = p.parent_path();   // trailing slash
+    return p.filename() == "fields" ? (p.parent_path() / time).string() : dir;
+}
+
 static int run(int argc, char** argv)
 {
     RunOptions o = parseOptions(argc, argv);
@@ -343,7 +351,7 @@ static int run(int argc, char** argv)
 
     const std::string outDir = o.outDir.empty() ? cs + "/gf" : o.outDir;  // use --out for concurrent runs (profiling) so logs are not clobbered
     std::filesystem::create_directories(outDir);
-    const std::string timesDir = !o.fieldsDir.empty() ? o.fieldsDir : !o.writeDir.empty() ? o.writeDir : outDir;   // holds the time directories
+    const std::string timesDir = !o.fieldsDir.empty() ? o.fieldsDir : !o.writeDir.empty() ? writeTarget(o.writeDir, ".") : outDir;   // holds the time directories
     RunLog log(outDir, cfg.transient);
     double nextWrite = tStart + cfg.writeDeltaT;
     Probe probe;
@@ -421,7 +429,12 @@ static int run(int argc, char** argv)
     }
     if (o.timing) { double tot = 0; for (auto& [k, v] : S.stageTime) tot += v; for (auto& [k, v] : S.stageTime) std::printf("  %-12s %8.3f s  %5.1f%%\n", k.c_str(), v, 100 * v / tot); }
     std::vector<std::string> finalDirs;
-    if (!o.writeDir.empty()) finalDirs.push_back(o.writeDir);
+    if (!o.writeDir.empty()) {
+        char name[64];
+        if (cfg.transient) std::snprintf(name, sizeof name, "%.10g", S.time);
+        else std::snprintf(name, sizeof name, "%d", S.iter);
+        finalDirs.push_back(writeTarget(o.writeDir, name));
+    }
     if (!o.fieldsDir.empty() && !cfg.transient) finalDirs.push_back(o.fieldsDir + "/" + std::to_string(S.iter));
     for (const auto& dir : finalDirs) {
         if (!o.postGiven) S.derivedFields = {"all"};   // the final write carries yPlus, wallShearStress, Q, lambda2 unless --post says otherwise
