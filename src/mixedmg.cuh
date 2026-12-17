@@ -100,42 +100,51 @@ void mixedSmooth(const MView<C>& A, float* x, float* work, const float* b, int d
         if ((W.n & 1) && toX) CK(cudaMemcpyAsync(x, work, size_t(A.n) * sizeof(float), cudaMemcpyDeviceToDevice, curStream()));
     }
 }
-template<class C> void mixedPattern(MLevel<C>& m, const LduAddr& a)
+// Sliding interface on a coarse level (OFSolvers::enableSliding): the entries (cell, other) that couple the two sides, both directions,
+// sorted. Rows of cells at the interface keep room for a fixed number of them, so the pattern stays when the couplings change.
+struct InterfaceRows { const int *rowId = nullptr, *run = nullptr; const double* up = nullptr; };   // cell -> interface row (-1: none) -> entries
+template<class C> void mixedPattern(MLevel<C>& m, const LduAddr& a, const int* pads = nullptr, int nPads = 0)   // pads: room before row c
 {
-    const int n = a.n; const size_t nnz = std::max<size_t>(2 * size_t(a.nF), 1); m.n = n;
+    const int n = a.n; const size_t nnz = std::max<size_t>(2 * size_t(a.nF) + nPads, 1); m.n = n;
     m.rs.alloc(n + 1); m.col.alloc(nnz); m.off.alloc(nnz); m.o.alloc(nnz);
     for (auto* v : {&m.del, &m.d, &m.b, &m.x, &m.w}) v->alloc(n);
     const int *lo = a.loStart, *own = a.ownStart, *lf = a.loFace, *l = a.l, *u = a.u; int *rs = m.rs, *col = m.col; int16_t* off = m.off;
-    forEach(n + 1, [=] __device__(long c) { rs[c] = lo[c] + own[c]; });
+    forEach(n + 1, [=] __device__(long c) { rs[c] = lo[c] + own[c] + (pads ? pads[c] : 0); });
     m.rowBase.alloc((n >> 5) + 1); m.rowOff.alloc(n + 1); m.delS.alloc(n); int* rb = m.rowBase; uint16_t* ro = m.rowOff;
     forEach((n >> 5) + 1, [=] __device__(long i) { rb[i] = rs[i << 5]; });
     forEach(n + 1, [=] __device__(long c) { ro[c] = uint16_t(rs[c] - rs[(c >> 5) << 5]); });
     forEach(n, [=] __device__(long c) {
-        int q = lo[c] + own[c];
+        int q = rs[c];
         auto put = [&](int j) { const long dl = long(j) - c; col[q] = j; off[q] = dl > INT16_MIN && dl <= INT16_MAX ? int16_t(dl) : int16_t(INT16_MIN); ++q; };
         for (int k = lo[c]; k < lo[c + 1]; ++k) put(l[lf[k]]);
         for (int f = own[c]; f < own[c + 1]; ++f) put(u[f]);
+        while (q < rs[c + 1]) { col[q] = int(c); off[q] = 0; ++q; }
     });
 }
 // coefficients of a level and, as kChebyBounds, the Gershgorin bound of its Jacobi-preconditioned operator
 template<class C>
-__global__ void kMixedFill(LduView A, C* o, float* af, float* del, typename RowSum<C>::type* delS, float* d, double* partial)
+__global__ void kMixedFill(LduView A, const int* rs, InterfaceRows I, C* o, float* af, float* del, typename RowSum<C>::type* delS, float* d, double* partial)
 {
     double mx = 1.0;
     for (long c = long(blockIdx.x) * TPB + threadIdx.x; c < A.n; c += long(gridDim.x) * TPB) {
-        const double di = A.d[c], iv = 1.0 / di; double s = di, g = fabs(di); int q = A.loStart[c] + A.ownStart[c];
+        const double di = A.d[c], iv = 1.0 / di; double s = di, g = fabs(di); int q = rs[c];
         for (int k = A.loStart[c]; k < A.loStart[c + 1]; ++k) { const double a = A.lo[A.loFace[k]]; s += a; g += fabs(a); if (af) af[q] = float(a); storeCoef(a * iv, o[q++]); }
         for (int f = A.ownStart[c]; f < A.ownStart[c + 1]; ++f) { const double a = A.up[f]; s += a; g += fabs(a); if (af) af[q] = float(a); storeCoef(a * iv, o[q++]); }
+        if (I.rowId) {
+            const int r = I.rowId[c];
+            if (r >= 0) for (int e = I.run[r]; e < I.run[r + 1]; ++e) { const double a = I.up[e]; s += a; g += fabs(a); storeCoef(a * iv, o[q++]); }
+            while (q < rs[c + 1]) storeCoef(0.0, o[q++]);
+        }
         del[c] = float(s * iv); storeCoef(s * iv, delS[c]); d[c] = float(di);
         g = g / fabs(di); mx = fmax(mx, isfinite(g) && di != 0 ? g : CUDART_INF);
     }
     const double m = blockMax(mx);
     if (!threadIdx.x) partial[blockIdx.x] = m;
 }
-template<class C> void mixedFill(MLevel<C>& m, const LduView& A, double* bound, bool exactFloat)
+template<class C> void mixedFill(MLevel<C>& m, const LduView& A, double* bound, bool exactFloat, InterfaceRows I = {})
 {
     const int nb = std::min(RED_BLOCKS, std::max(1, nblk(A.n))); double* partial = SB().part;
-    kMixedFill<C><<<nb, TPB, 0, curStream()>>>(A, m.o.p, exactFloat ? m.a.p : nullptr, m.del.p, m.delS.p, m.d.p, partial);
+    kMixedFill<C><<<nb, TPB, 0, curStream()>>>(A, m.rs.p, I, m.o.p, exactFloat ? m.a.p : nullptr, m.del.p, m.delS.p, m.d.p, partial);
     kChebyBoundMax<<<1, TPB, 0, curStream()>>>(nb, partial, bound);
     CK(cudaGetLastError());
 }
@@ -150,7 +159,7 @@ __device__ inline void floatAmulRow(const FloatRows& R, const double* d, const X
 }
 // inverse of D^-1 A of a small level by Gauss-Jordan elimination, in one block. The matrix is definite: no pivoting. A vanishing pivot (singular
 // system) drops that unknown.
-inline __global__ void kDenseInverse(LduView A, float* inv)
+inline __global__ void kDenseInverse(LduView A, int nI, const int* ic, const int* io, const double* iu, float* inv)
 {
     __shared__ float row[DENSE_MAX], col[DENSE_MAX];
     const int n = A.n, t = threadIdx.x, T = blockDim.x, nn = n * n;
@@ -161,6 +170,7 @@ inline __global__ void kDenseInverse(LduView A, float* inv)
         for (int k = A.loStart[c]; k < A.loStart[c + 1]; ++k) { const int f = A.loFace[k]; inv[c * n + A.l[f]] = float(A.lo[f] * iv); }
         for (int f = A.ownStart[c]; f < A.ownStart[c + 1]; ++f) inv[c * n + A.u[f]] = float(A.up[f] * iv);
     }
+    for (int e = t; e < nI; e += T) inv[ic[e] * n + io[e]] = float(iu[e] / A.d[ic[e]]);   // sliding interface
     __syncthreads();
     for (int p = 0; p < n; ++p) {
         for (int j = t; j < n; j += T) { row[j] = inv[p * n + j]; col[j] = inv[j * n + p]; }
@@ -175,10 +185,10 @@ inline __global__ void kDenseInverse(LduView A, float* inv)
         __syncthreads();
     }
 }
-inline void denseInverse(const LduView& A, float* d, float* inv)
+inline void denseInverse(const LduView& A, float* d, float* inv, int nI = 0, const int* ic = nullptr, const int* io = nullptr, const double* iu = nullptr)
 {
     const double* ad = A.d; forEach(A.n, [=] __device__(long i) { d[i] = float(ad[i]); });
-    kDenseInverse<<<1, 1024, 0, curStream()>>>(A, inv); CK(cudaGetLastError());
+    kDenseInverse<<<1, 1024, 0, curStream()>>>(A, nI, ic, io, iu, inv); CK(cudaGetLastError());
 }
 
 // as gamgScale: x = sf x + (b - sf D^-1 A x), sf = (x . D b)/(x . A x)

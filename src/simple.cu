@@ -174,7 +174,7 @@ void Simple::solveSystem(Matrix& M, const double* d, const double* b, Field& F, 
     if (ctl.name != "PBiCGStab") { ofs.solveAsync(d, upC, symmetric ? nullptr : loC, b, x, ctl, st, reuseMatrix); return; }
     // PBiCGStab: Jacobi-preconditioned BiCGStab (used only by the tight-tolerance twin tests, where the
     // solution is converged to round-off and the iterate path is irrelevant)
-    const double *up = upC, *lo = loC ? loC : upC; double* val = csrVal;
+    const double *up = upC, *lo = loC ? loC : upC; csrVal.alloc(2 * size_t(m.nI)); double* val = csrVal;
     forEach(nC, [=] __device__(long cell) {
         for (int k = mm.rowStart[cell]; k < mm.rowStart[cell + 1]; ++k) val[k] = mm.nzUp[k] ? up[mm.nzFace[k]] : lo[mm.nzFace[k]];
     });
@@ -256,12 +256,13 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
 void Simple::allocMeshArrays()
 {
     const int nF = m.nF, nB = m.nB;
-    buildLeastSquares();
+    bool used = !cfg.moving;   // a moving mesh needs them again at every step: only if a scheme uses them
+    for (const GradSpec& g : {U.gs, p.gs, k.gs, omega.gs, gam.gs, nut.gs, yF.gs, cfg.gradDefault}) used |= g.base == 1;
+    if (used) buildLeastSquares();
     phiHbyA.alloc(nF);
-    MU.alloc(3, m, true); MU2.alloc(3, m, true); Mp.alloc(1, m, false); Mk.alloc(1, m, true); Momega.alloc(1, m, true); Mgam.alloc(1, m, true);
+    MU.alloc(3, m, true); if (!fast || prec.momentum != 32) MU2.alloc(3, m, true); Mp.alloc(1, m, false); Mk.alloc(1, m, true); Momega.alloc(1, m, true); Mgam.alloc(1, m, true);
     Mp.ffc.free();
-    csrVal.alloc(m.rowStart ? hm.rowStart.back() : 0);
-    sTmp.alloc(9 * size_t(nF)); fTmp.alloc(3 * size_t(nF)); fTmp3.alloc(9 * size_t(nB) + 9);
+    sTmp.alloc(std::max(2 * size_t(nF), 9 * size_t(nB))); fTmp.alloc(3 * size_t(nF)); fTmp3.alloc(9 * size_t(nB) + 9);
 }
 
 // ===================================================================== SIMPLE iteration

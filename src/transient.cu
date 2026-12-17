@@ -20,7 +20,9 @@ void Simple::enableMotion(SlidingMesh& s, Mesh& stitched)
     sliding = &s; movingMesh = &stitched;
     faceBase.upload(s.baseFace());
     makeFaceVelocity();
-    Uf0.copyFrom(Uf); Uf00.copyFrom(Uf); Uf000.copyFrom(Uf);
+    Uf0.copyFrom(Uf);
+    if (cfg.backward || cfg.bdf2opt) Uf00.copyFrom(Uf);   // the older levels only where the time scheme reads them
+    if (cfg.bdf2opt) Uf000.copyFrom(Uf);
 }
 
 void Simple::initTransient()
@@ -40,7 +42,7 @@ void Simple::storeOldTimes()
     U000.copyFrom(U00); Ub000.copyFrom(Ub00); k000.copyFrom(k00); om000.copyFrom(om00); ga000.copyFrom(ga00);
     U00.copyFrom(U0); Ub00.copyFrom(Ub0); k00.copyFrom(k0); om00.copyFrom(om0); ga00.copyFrom(ga0);
     U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in);
-    if (cfg.moving) { Uf000.copyFrom(Uf00); Uf00.copyFrom(Uf0); Uf0.copyFrom(Uf); }
+    if (cfg.moving) { if (Uf000.n) Uf000.copyFrom(Uf00); if (Uf00.n) Uf00.copyFrom(Uf0); Uf0.copyFrom(Uf); }
     else { phi000.copyFrom(phi00); phi00.copyFrom(phi0); phi0.copyFrom(phi); }
 }
 
@@ -71,6 +73,14 @@ void Simple::makeFaceVelocity()
         const double corr = ph[f] / mm.magSf[f] - nu;
         for (int d = 0; d < 3; ++d) uf[d * nF + f] = u[d] + mm.nf(d, f) * corr;
     });
+}
+
+// moving mesh, after a pressure corrector: Uf from the absolute flux, then the flux relative to the mesh
+void Simple::makeRelative(bool lastOfStep)
+{
+    if (lastOfStep) makeFaceVelocity();   // only the next step uses it
+    double* ph = phi; const double* mf = meshPhi;
+    forEach(m.nF, [=] __device__(long f) { ph[f] -= mf[f]; });
 }
 
 // absolute flux on the new mesh (OpenFOAM-13 motionCorrector): Sf & Uf, then correctUphiBCs: where U fixes
@@ -179,9 +189,10 @@ void Simple::moveMesh()
         meshPhi.upload(sliding->meshFlux(cfg.deltaT));
     }
     allocMeshArrays();
+    if (fast) updateFast();
     motionLap("least squares, arrays");
     const int nF = m.nF, nC = m.nC, nB = m.nB, nBase = sliding->base().nFaces;
-    phi.alloc(nF); ddtFlux.alloc(nF); Uf0.alloc(3 * size_t(nF)); Uf00.alloc(3 * size_t(nF)); Uf000.alloc(3 * size_t(nF));
+    phi.alloc(nF); ddtFlux.alloc(nF); Uf0.alloc(3 * size_t(nF)); if (UfOld0.n) Uf00.alloc(3 * size_t(nF)); if (UfOld00.n) Uf000.alloc(3 * size_t(nF));
     faceWhere.alloc(nBase);
     {
         int* where = faceWhere; const int* old = faceBaseOld;
@@ -207,8 +218,8 @@ void Simple::moveMesh()
         });
     };
     remap(UfOld, U0, Ub0, Uf0);
-    remap(UfOld0, U00, Ub00, Uf00);
-    remap(UfOld00, U000, Ub000, Uf000);
+    if (UfOld0.n) remap(UfOld0, U00, Ub00, Uf00);
+    if (UfOld00.n) remap(UfOld00, U000, Ub000, Uf000);
     Uf.copyFrom(Uf0);
     movingWallVelocity(mag(cfg.Omega) * cfg.deltaT);
     updateSlipWalls();

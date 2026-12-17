@@ -161,7 +161,7 @@ void Simple::pressureCorrector(Matrix& UEqn, int corr, int nCorr, StageClock& cl
     clock.lap("p.solve");
     relaxPressure();
     stage("S.p_relaxed");
-    correctVelocity(rq);
+    correctVelocity(rq, corr == nCorr - 1);
     stage("S.U");
     clock.lap("p.correct");
 }
@@ -349,20 +349,16 @@ void Simple::relaxPressure()
 }
 
 // U = HbyA - rAU*grad(p); U.correctBoundaryConditions() (updateCoeffs with the new phi)
-void Simple::correctVelocity(const double* rq)
+void Simple::correctVelocity(const double* rq, bool lastCorr)
 {
-    const int nC = m.nC, nF = m.nF;
+    const int nC = m.nC;
     gradField(p, wk3, fTmp3);
     stage("S.gradp");
     double* ui = U.in; const double* gp = wk3; const double* hb = HbyA;
     forEach(nC, [=] __device__(long c) { for (int q = 0; q < 3; ++q) ui[q * nC + c] = hb[q * nC + c] - rq[c] * gp[size_t(q) * nC + c]; });
     updateMixedVF(U); evaluateBCs(U);
     // moving mesh: the pressure equation works on the absolute flux. fvc::correctUf, then fvc::makeRelative
-    if (cfg.moving) {
-        makeFaceVelocity();
-        double* ph = phi; const double* mf = meshPhi;
-        forEach(nF, [=] __device__(long f) { ph[f] -= mf[f]; });
-    }
+    if (cfg.moving) makeRelative(finalOuter && lastCorr);
 }
 
 } // namespace gf

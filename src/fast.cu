@@ -1,5 +1,5 @@
 // fast.cu: the iteration of momentum.cu / turbulence.cu with mixed-precision assembly, equation by equation as chosen in
-// Simple::prec (the settings file of gfrun -fastest). Fixed meshes without IDDES, steady and transient.
+// Simple::prec (the settings file of gfrun -fastest). Not for IDDES. Moving meshes: with GPU mesh motion.
 //
 // Same equations, schemes, boundary conditions and linear solvers; not the same last digits. Fields, fluxes, matrix
 // diagonals, right-hand sides and the residual every solve starts from stay FP64. Off-diagonal coefficients are FP32, with the diagonal formed
@@ -12,6 +12,10 @@
 #include "fvops.cuh"
 
 #include <cmath>
+#include <thrust/execution_policy.h>
+#include <thrust/reduce.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
 
 namespace gf {
 
@@ -19,22 +23,40 @@ namespace gf {
 bool Simple::enableFast(const AssemblyPrecision& p_)
 {
     prec = p_;
-    if (cfg.moving || cfg.iddes) return false;
+    if (cfg.iddes || (cfg.moving && !gpuMotionPossible())) return false;
     auto F = std::make_shared<FastData>();
-    DM mm = m; const int nC = m.nC, nB = m.nB, nI = m.nI, nF = m.nF;
-    const size_t nnz = size_t(nF) + nI;
-    F->nb.alloc(nnz); F->fs.alloc(nnz); F->off.alloc(nnz); F->D.alloc(3 * nnz);
-    for (auto* a : {&F->Sf, &F->cv, &F->dP, &F->dN, &F->fc}) a->alloc(3 * size_t(nF));
-    for (auto* a : {&F->w, &F->ndc, &F->magSf}) a->alloc(nF);
+    DM mm = m; const int nC = m.nC, nB = m.nB, nI = m.nI;
     for (auto* a : {&F->gU}) a->alloc(9 * size_t(nC));
     for (auto* a : {&F->gP, &F->g1, &F->gO, &F->nw}) a->alloc(3 * size_t(nC));
     for (auto* a : {&F->gUb}) a->alloc(9 * size_t(nB));
     for (auto* a : {&F->gPb, &F->g1b, &F->gOb, &F->nwb}) a->alloc(3 * size_t(nB));
-    F->lu.alloc(2 * size_t(nI)); F->fk.alloc(3 * size_t(nI)); F->rowSum.alloc(nC); F->omegaWall.alloc(nC); F->o.alloc(nnz); F->sums.alloc(9);
+    // FP64 arrays that these equations do not use
+    if (prec.momentum == 32) { gradU.free(); gradUb.free(); for (auto* a : {&MU2.diag, &MU2.upper, &MU2.lower, &MU2.source, &MU2.ic, &MU2.bc}) a->free(); }
+    if (prec.turbulence == 32) { tGradU.free(); tGradUb.free(); }
+    F->rowSum.alloc(nC); F->omegaWall.alloc(nC); F->sums.alloc(9);
     for (auto* a : {&F->iD, &F->e, &F->r}) a->alloc(3 * size_t(nC));
     for (auto* a : {&F->d, &F->b}) a->alloc(3 * size_t(nC));
     { int8_t* ow = F->omegaWall; const int8_t* kd = omega.kind;
       forEach(nC, [=] __device__(long c) { bool wall = false; forBoundaryFaces(mm, c, [&](int, int j) { if (kd[j] == BC_OMEGAWF) wall = true; }); ow[c] = wall; }); }
+    // grad(U) can be carried to the next iteration unless the MRF correction overwrites a boundary value that evaluateBCs() set
+    for (int j = 0; j < nB; ++j) if (cfg.mrf && hm.mrfFace[nI + j] == 1 && !fixedLike(U.hkind[j])) F->cacheU = false;
+    fast = F;
+    yF.gs = cfg.gradDefault;
+    updateFast();
+    CK(cudaStreamSynchronize(curStream()));
+    return true;
+}
+
+// geometry, adjacency and what is sized by the faces; again for every position of a moving mesh
+void Simple::updateFast()
+{
+    FastData* F = fast.get(); F->gUCached = F->gPCached = false;
+    DM mm = m; const int nC = m.nC, nB = m.nB, nI = m.nI, nF = m.nF;
+    const size_t nnz = size_t(nF) + nI;
+    F->nb.alloc(nnz); F->fs.alloc(nnz); F->off.alloc(nnz); F->D.alloc(3 * nnz); F->o.alloc(nnz);
+    for (auto* a : {&F->Sf, &F->cv, &F->dP, &F->dN, &F->fc}) a->alloc(3 * size_t(nF));
+    for (auto* a : {&F->w, &F->ndc, &F->magSf}) a->alloc(nF);
+    F->lu.alloc(2 * size_t(nI)); F->fk.alloc(3 * size_t(nI));
     int *nb = F->nb, *fs = F->fs; int16_t* off = F->off; float* D = F->D;
     forEach(nC, [=] __device__(long c) {
         for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) {
@@ -81,18 +103,20 @@ bool Simple::enableFast(const AssemblyPrecision& p_)
             }
         });
     }
-    // cells with boundary faces
+    // cells with boundary faces, both in ascending order
     {
-        std::vector<int> cells, start{0}, faces; std::vector<std::vector<int>> of(nC);
-        for (int j = 0; j < nB; ++j) of[hm.owner[nI + j]].push_back(j);
-        for (int c = 0; c < nC; ++c) if (!of[c].empty()) { cells.push_back(c); faces.insert(faces.end(), of[c].begin(), of[c].end()); start.push_back(int(faces.size())); }
-        F->bc.upload(cells); F->bcs.upload(start); F->bcj.upload(faces);
+        static DArray<int> key, head; key.alloc(nB); head.alloc(size_t(nB) + 1); F->bcj.alloc(nB);
+        int *k = key, *h = head, *fj = F->bcj; const int* own = mm.own; auto pol = thrust::cuda::par(thrustMemory()).on(curStream());
+        forEach(nB, [=] __device__(long j) { k[j] = own[nI + j]; fj[j] = int(j); });
+        thrust::stable_sort_by_key(pol, k, k + nB, fj);
+        forEach(long(nB) + 1, [=] __device__(long j) { h[j] = j < nB && (j == 0 || k[j] != k[j - 1]); });
+        const int n = thrust::reduce(pol, h, h + nB);
+        thrust::exclusive_scan(pol, h, h + nB + 1, h);
+        F->bc.alloc(n); F->bcs.alloc(size_t(n) + 1); int *bc = F->bc, *bcs = F->bcs;
+        forEach(nB, [=] __device__(long j) { if (h[j + 1] != h[j]) { bc[h[j]] = k[j]; bcs[h[j]] = int(j); } });
+        forEach(1, [=] __device__(long) { bcs[n] = nB; });
     }
-    // grad(U) can be carried to the next iteration unless the MRF correction overwrites a boundary value that evaluateBCs() set
-    for (int j = 0; j < nB; ++j) if (cfg.mrf && hm.mrfFace[nI + j] == 1 && !fixedLike(U.hkind[j])) F->cacheU = false;
-    // wall-normal direction: grad(y)/|grad(y)|, constant on a steady mesh
-    fast = F;
-    yF.gs = cfg.gradDefault;
+    // wall-normal direction: grad(y)/|grad(y)|
     if (cfg.transition) {
         fastGrad(yF, F->nw, F->nwb);
         float* n[2] = {F->nw, F->nwb}; const int cnt[2] = {nC, nB};
@@ -100,8 +124,6 @@ bool Simple::enableFast(const AssemblyPrecision& p_)
             const float mg = fmaxf(sqrtf(g[3 * i] * g[3 * i] + g[3 * i + 1] * g[3 * i + 1] + g[3 * i + 2] * g[3 * i + 2]), 1e-15f);
             for (int d = 0; d < 3; ++d) g[3 * i + d] /= mg; }); }
     }
-    CK(cudaStreamSynchronize(curStream()));
-    return true;
 }
 
 // ===================================================================== operators
@@ -214,14 +236,21 @@ void Simple::fastSolve(Matrix& M, const double* src0, const float* gp, Field& F,
 
 // ---------------------------------------------------------------- mixed-precision smoothSolver
 // Coloured (sym)GaussSeidel on the correction: r = b - A x once in FP64, then FP32 sweeps on A e = r and x += e. The iterates are those of
-// smoothSolver up to FP32 rounding of e, so this is for solves that reduce the residual by a few orders at most. A symmetric sweep ends with
+// smoothSolver up to FP32 rounding of e. Solves that reduce the residual by more than a few orders (relTol < 1e-3) add e to x after every
+// iteration and compute r again, in FP64. A symmetric sweep ends with
 // colour 0: the next one need not start with it, and its residual is zero, so both are skipped. All components of
-// a vector are swept together until each has converged. Residual normalisation and convergence test are OpenFOAM's.
+// a vector are swept together; each stops when it has converged. Residual normalisation and convergence test are OpenFOAM's.
 bool Simple::fastSmootherFits(const SolverCtl& c) const
 {
-    return c.sweepPrecision == 32 && ofs.coloured && c.name == "smoothSolver" && (c.smoother == "symGaussSeidel" || c.smoother == "GaussSeidel") && c.relTol >= 1e-3;
+    return c.sweepPrecision == 32 && ofs.coloured && c.name == "smoothSolver" && (c.smoother == "symGaussSeidel" || c.smoother == "GaussSeidel");
 }
 struct SmoothCtl { double tol, relTol; int maxIter, minIter, inc; };
+// this component needs another iteration. The others keep their values, as in one solve per component: where the tolerance is loose, the
+// iterate at which a component stops matters.
+__device__ static inline bool active(const SolveState& s, const SmoothCtl& c)
+{
+    return (s.iters < c.maxIter && !converged(s.fin, s.init, c.tol, c.relTol)) || s.iters < c.minIter;
+}
 // sums: normFactor and sum|r| per component
 template <int NC>
 __global__ void kSmoothStart(const double* sums, SolveState* s, SmoothCtl c, CondHandle h)
@@ -231,17 +260,18 @@ __global__ void kSmoothStart(const double* sums, SolveState* s, SmoothCtl c, Con
         s[q] = SolveState{}; s[q].nf = sums[q] + SOLVER_SMALL; s[q].init = s[q].fin = sums[NC + q] / s[q].nf;
         more |= c.minIter > 0 || !converged(s[q].fin, s[q].init, c.tol, c.relTol);
     }
-    cudaGraphSetConditional(h, more ? 1u : 0u);
+    h.set(more ? 1u : 0u);
 }
 template <int NC>
 __global__ void kSmoothStep(const double* sums, SolveState* s, SmoothCtl c, CondHandle h)
 {
     bool more = false;
     for (int q = 0; q < NC; ++q) {
+        if (!active(s[q], c)) continue;
         s[q].fin = sums[q] / s[q].nf; s[q].iters += c.inc;
-        more |= (s[q].iters < c.maxIter && !converged(s[q].fin, s[q].init, c.tol, c.relTol)) || s[q].iters < c.minIter;
+        more |= active(s[q], c);
     }
-    cudaGraphSetConditional(h, more ? 1u : 0u);
+    h.set(more ? 1u : 0u);
 }
 // neighbour of entry k of cell c; cyc: across the periodic boundary
 __device__ static inline int neighbour(const FastView& v, long c, int k, bool& cyc)
@@ -252,7 +282,7 @@ __device__ static inline int neighbour(const FastView& v, long c, int k, bool& c
 }
 // one colour of a Gauss-Seidel sweep
 template <int NC>
-__global__ void kSweepColour(int n, const int* order, const int* cfs, FastView v, const float* o, const float* iD, const float* r, float* e, float s0, float s1, float s2)
+__global__ void kSweepColour(int n, const int* order, const int* cfs, FastView v, const float* o, const float* iD, const float* r, float* e, float s0, float s1, float s2, const SolveState* st, SmoothCtl ctl)
 {
     FOR_N(i, n);
     const int c = order[i]; const float rs[3] = {s0, s1, s2}; float a[NC];
@@ -261,7 +291,7 @@ __global__ void kSweepColour(int n, const int* order, const int* cfs, FastView v
         bool cyc; const int j = neighbour(v, c, k, cyc); const float w = o[k];
         for (int q = 0; q < NC; ++q) { const float x = e[size_t(NC) * j + q]; a[q] -= w * (NC == 3 && cyc ? rs[q] * x : x); }
     }
-    for (int q = 0; q < NC; ++q) e[size_t(NC) * c + q] = a[q] * iD[size_t(NC) * c + q];
+    for (int q = 0; q < NC; ++q) if (active(st[q], ctl)) e[size_t(NC) * c + q] = a[q] * iD[size_t(NC) * c + q];
 }
 
 template <int NC>
@@ -276,9 +306,10 @@ void Simple::fastSmooth(Field& F, const SolverCtl& ctl, const char* const* names
     const int *col = a.colour, *order = a.colourOrder; const int r0 = sym ? a.colourStart[1] : 0;
     auto colour = [&](int L) {
         const int n = a.colourStart[L + 1] - a.colourStart[L];
-        if (n) kSweepColour<NC><<<nblk(n), TPB, 0, curStream()>>>(n, a.colourOrder.p + a.colourStart[L], mm.cfs, v, o, iD, r, e, float(mm.rs[0]), float(mm.rs[1]), float(mm.rs[2]));
+        if (n) kSweepColour<NC><<<nblk(n), TPB, 0, curStream()>>>(n, a.colourOrder.p + a.colourStart[L], mm.cfs, v, o, iD, r, e, float(mm.rs[0]), float(mm.rs[1]), float(mm.rs[2]), st, sc_);
         CK(cudaGetLastError());
     };
+    const bool refine = ctl.relTol < 1e-3;
     auto record = [&] {
         deviceWhile([&](CondHandle h) {
             double* mean = sc + 2 * NC;   // gSum(x) per component -> 2..: kept behind the normFactor sums
@@ -303,7 +334,20 @@ void Simple::fastSmooth(Field& F, const SolverCtl& ctl, const char* const* names
                 for (int L = sym ? 1 : 0; L < nCol; ++L) colour(L);
                 if (sym) for (int L = nCol - 2; L >= 0; --L) colour(L);   // the last colour would only repeat its update
             }
-            devSum<NC>(nC - r0, [=] __device__(long i, double* s) {
+            if (refine) {
+                forEach(nC, [=] __device__(long c) { for (int q = 0; q < NC; ++q) if (active(st[q], sc_)) x[size_t(q) * nC + c] += double(e[size_t(NC) * c + q]); });
+                devSum<NC>(nC, [=] __device__(long c, double* s) {
+                    double ax[NC]; for (int q = 0; q < NC; ++q) ax[q] = d[size_t(NC) * c + q] * x[size_t(q) * nC + c];
+                    for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) {
+                        bool cyc; const int j = neighbour(v, c, k, cyc); const float w = o[k];
+                        for (int q = 0; q < NC; ++q) { const bool neg = NC == 3 && cyc && mm.rs[q] < 0; ax[q] += double(neg ? -w : w) * x[size_t(q) * nC + j]; }
+                    }
+                    for (int q = 0; q < NC; ++q) {
+                        const double res = b[size_t(NC) * c + q] - ax[q]; s[q] += fabs(res);
+                        r[size_t(NC) * c + q] = float(res); e[size_t(NC) * c + q] = sym && col[c] == 0 ? float(res) * iD[size_t(NC) * c + q] : 0.0f;
+                    }
+                }, sc);
+            } else devSum<NC>(nC - r0, [=] __device__(long i, double* s) {
                 const int c = order[r0 + i]; float a[NC]; for (int q = 0; q < NC; ++q) a[q] = r[size_t(NC) * c + q] - e[size_t(NC) * c + q] / iD[size_t(NC) * c + q];
                 for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) {
                     bool cyc; const int j = neighbour(v, c, k, cyc); const float w = o[k];
@@ -315,7 +359,7 @@ void Simple::fastSmooth(Field& F, const SolverCtl& ctl, const char* const* names
         });
     };
     D.graphs.run({&ctl, x, st}, record);
-    forEach(nC, [=] __device__(long c) { if (st->iters > 0) for (int q = 0; q < NC; ++q) x[size_t(q) * nC + c] += double(e[size_t(NC) * c + q]); });
+    if (!refine) forEach(nC, [=] __device__(long c) { for (int q = 0; q < NC; ++q) if (st[q].iters > 0) x[size_t(q) * nC + c] += double(e[size_t(NC) * c + q]); });
 }
 
 // ===================================================================== momentum and pressure
@@ -361,6 +405,7 @@ void Simple::fastMomentumAndPressure()
         forEach(nC, [=] __device__(long c) { for (int q = 0; q < 3; ++q) ui[size_t(q) * nC + c] = hb[size_t(q) * nC + c] - rq[c] * gp[3 * c + q]; });
     }
     updateMixedVF(U); evaluateBCs(U);
+    if (cfg.moving) makeRelative(finalOuter && corr == nCorr - 1);
     D.gPCached = true;
     clock.lap("p.correct");
     }
@@ -474,7 +519,7 @@ void Simple::fastMomentumSolve(Matrix& M)
 void Simple::fastHbyA(Matrix& M)
 {
     DM mm = m; const FastView v = fast->view(); const int nC = m.nC, nB = m.nB;
-    double *ra = rAU, *hb = HbyA, *hbb = HbyAb, *h1 = H1c, *rt = rAtU; const bool simplec = cfg.consistent, dbl = momentumNeedsFP64Matrix(); const double* row = fast->rowSum; const float* o = fast->o;
+    double *ra = rAU, *hb = HbyA, *hbb = HbyAb, *h1 = H1c, *rt = rAtU; const bool simplec = cfg.consistent, of13 = cfg.moving, dbl = momentumNeedsFP64Matrix(); const double* row = fast->rowSum; const float* o = fast->o;
     const double *dg = M.diag, *ic = M.ic, *bc = M.bc, *up = M.upper, *lo = M.lower, *src = M.source, *ui = U.in, *ub = U.b; const int8_t* uk = U.kind;
     forEach(nC, [=] __device__(long c) {
         double D = dg[c], h[3]; for (int q = 0; q < 3; ++q) h[q] = src[size_t(q) * nC + c];
@@ -490,7 +535,7 @@ void Simple::fastHbyA(Matrix& M)
         }
         const double V = mm.V[c], r = V / D; ra[c] = r;
         for (int q = 0; q < 3; ++q) hb[size_t(q) * nC + c] = h[q] / D;
-        if (simplec) { h1[c] = -row[c] / V; rt[c] = V / (D + row[c]); }
+        if (simplec) { h1[c] = -row[c] / V; rt[c] = V / (D + row[c]); if (of13 && h1[c] > 0.9 / r) { h1[c] = 0.9 / r; rt[c] = 10 * r; } }   // the limit of simplecCorrection()
     });
     forEach(nB, [=] __device__(long j) {
         const int P = mm.own[mm.nI + j];
@@ -612,9 +657,9 @@ void Simple::fastTurbulence()
     FastData& D = *fast; const int nC = m.nC, nB = m.nB; DM mm = m; const FastView v = D.view();
     fastGrad(U, D.gU, D.gUb); D.gUCached = D.cacheU;
     {   // divU, S2, GbyNu0, G
-        const float *g = D.gU, *gb = D.gUb; const double *ni = nut.in, *ph = phi; double *dv = divU, *s2 = S2, *s2b = S2b, *gn = GbyNu0, *Gp = G;
+        const float *g = D.gU, *gb = D.gUb; const double *ni = nut.in, *ph = phi, *mf = cfg.moving ? meshPhi.p : nullptr; double *dv = divU, *s2 = S2, *s2b = S2b, *gn = GbyNu0, *Gp = G;
         forEach(nC, [=] __device__(long c) {
-            double s = 0; for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) { const double x = ph[v.fs[k] >> 1]; if (v.fs[k] & 1) s -= x; else s += x; }
+            double s = 0; for (int k = mm.cfs[c]; k < mm.cfs[c + 1]; ++k) { const int f = v.fs[k] >> 1; const double x = mf ? ph[f] + mf[f] : ph[f]; if (v.fs[k] & 1) s -= x; else s += x; }   // of the absolute flux
             dv[c] = s / mm.V[c];
             const float* t = g + 9 * c; const float S = symm2(t), tr = t[0] + t[4] + t[8];
             const float gg = S - (2.0f / 3.0f) * tr * tr;   // gradU && dev(twoSymm(gradU))

@@ -1,5 +1,6 @@
 // gpu.cuh: device buffers, launch helpers and reductions.
 #pragma once
+#include <cstddef>
 #include <future>
 #include <cuda_runtime.h>
 
@@ -55,6 +56,22 @@ struct DArray {
     void copyFrom(const DArray& o) { if (o.n != n) alloc(o.n); if (n) CK(cudaMemcpyAsync(p, o.p, n * sizeof(T), cudaMemcpyDeviceToDevice, curStream())); }
     operator T*() const { return p; }
 };
+
+// Temporary memory of thrust, kept for the next call (allocating device memory waits for the GPU): thrust::cuda::par(thrustMemory()).on(stream)
+struct ThrustMemory {
+    using value_type = char;
+    std::multimap<size_t, char*> unused; std::map<char*, size_t> used;
+    char* allocate(std::ptrdiff_t n)
+    {
+        size_t size = 4096; while (size < size_t(n)) size *= 2;
+        char* p = nullptr;
+        if (auto it = unused.find(size); it != unused.end()) { p = it->second; unused.erase(it); }
+        else CK(cudaMalloc(&p, size));
+        used[p] = size; return p;
+    }
+    void deallocate(char* p, size_t) { auto it = used.find(p); unused.emplace(it->second, p); used.erase(it); }
+};
+inline ThrustMemory& thrustMemory() { static thread_local ThrustMemory m; return m; }
 
 constexpr int TPB = 256;
 inline int nblk(long n) { return int((n + TPB - 1) / TPB); }
@@ -131,12 +148,15 @@ inline void forEachSum(long n, F f, double* res)
 // CUDA graph replay of a launch sequence without host synchronisation: record() is captured on first use,
 // then replayed. The graph bakes in pointers and scalar arguments, so the key must identify both. Inside an
 // enclosing capture, record() is simply recorded into it.
+// true: nothing is recorded; loops read their condition on the host. For moving meshes, whose sizes change every step: recording
+// would cost more than it saves.
+inline bool& hostLoops() { static bool on = false; return on; }
 template<class Key>
 class GraphCache {
 public:
     template<class F> void run(const Key& k, F record)
     {
-        if (capturing()) { record(); return; }
+        if (capturing() || hostLoops()) { record(); return; }
         auto it = g_.find(k);
         if (it == g_.end()) {
             CK(cudaStreamBeginCapture(curStream(), cudaStreamCaptureModeRelaxed));
@@ -177,22 +197,31 @@ private:
 //   init(h): records the work before the loop; its last kernel sets the initial condition with
 //            cudaGraphSetConditional(h, ...)
 //   body(h): records one loop iteration; its last kernel sets whether to run another one
-using CondHandle = cudaGraphConditionalHandle;
+struct CondHandle {
+    cudaGraphConditionalHandle h; int* flag;   // flag: pinned host memory, with hostLoops()
+    __device__ void set(unsigned v) const { if (flag) *flag = int(v); else cudaGraphSetConditional(h, v); }
+};
 template<class Init, class Body>
 void deviceWhile(Init init, Body body)
 {
+    if (hostLoops() && !capturing()) {
+        static int* flag = [] { int* p; CK(cudaMallocHost(&p, sizeof(int))); return p; }();
+        const CondHandle h{0, flag};
+        init(h);
+        while (true) { CK(cudaStreamSynchronize(curStream())); if (!*flag) return; body(h); }
+    }
     static thread_local std::vector<cudaStream_t> pool;   // one capture stream per nesting depth
     static thread_local int depth = 0;
     cudaStream_t s = curStream();
     cudaStreamCaptureStatus st; cudaGraph_t g; const cudaGraphNode_t* deps; size_t nd;
     CK(cudaStreamGetCaptureInfo(s, &st, nullptr, &g, nullptr, nullptr, nullptr));
     if (st != cudaStreamCaptureStatusActive) throw std::runtime_error("deviceWhile: not capturing");
-    CondHandle h; CK(cudaGraphConditionalHandleCreate(&h, g, 0, cudaGraphCondAssignDefault));
+    CondHandle h{0, nullptr}; CK(cudaGraphConditionalHandleCreate(&h.h, g, 0, cudaGraphCondAssignDefault));
     init(h);
     CK(cudaStreamGetCaptureInfo(s, &st, nullptr, &g, &deps, nullptr, &nd));
     cudaGraphNodeParams p{};
     p.type = cudaGraphNodeTypeConditional;
-    p.conditional.handle = h; p.conditional.type = cudaGraphCondTypeWhile; p.conditional.size = 1;
+    p.conditional.handle = h.h; p.conditional.type = cudaGraphCondTypeWhile; p.conditional.size = 1;
     cudaGraphNode_t node; CK(cudaGraphAddNode(&node, g, deps, nullptr, nd, &p));
     CK(cudaStreamUpdateCaptureDependencies(s, &node, nullptr, 1, cudaStreamSetCaptureDependencies));
     if (int(pool.size()) <= depth) { cudaStream_t b; CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking)); pool.push_back(b); }

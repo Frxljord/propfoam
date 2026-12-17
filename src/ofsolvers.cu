@@ -1,5 +1,11 @@
 // ofsolvers.cu: see ofsolvers.cuh
 #include "ofsolvers.cuh"
+
+#include <thrust/binary_search.h>
+#include <thrust/execution_policy.h>
+#include <thrust/reduce.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
 #include "mesh.hpp"
 #include "vec.hpp"
 #include <cuda_fp16.h>
@@ -24,11 +30,18 @@ struct GLevel {                       // coarse level k >= 1 (OpenFOAM matrixLev
     DArray<double> d, up, rD, corr, src, bPrime, rA, Acf, chebyBound;
     DArray<int> chebyNb; DArray<double> chebyCoef;   // lower-face cache for the Chebyshev smoother (see LduView)
 };
+struct InterfaceLevel {
+    int n = 0;                        // entries (cell, other), sorted; each sums the entries g[gS[e]..] of the finer level (level 0: faces)
+    DArray<int> cell, other, gS, g; DArray<double> up;
+    // rows with room for them; kept while they fit
+    int nRow = 0, nPads = 0; DArray<int> row, rowId, cap, pads, run;
+};
 struct Coef8; template<class C> struct MHier;   // mixedmg.cuh
 struct GamgHierarchy {
     int nCalls = 0;                   // pairGAMGAgglomeration::agglomerate calls (each toggles forward_)
     std::vector<GLevel> L;            // L[0] unused (finest = mesh)
     DArray<double> coarsestWork;
+    std::vector<InterfaceLevel> I; bool moved = false;   // sliding mesh: couplings per level; moved: not yet in the low-precision levels
     std::shared_ptr<MHier<float>> m32; std::shared_ptr<MHier<__half>> m16; std::shared_ptr<MHier<Coef8>> m8;   // low-precision V-cycle levels, built on first use
 };
 
@@ -106,7 +119,8 @@ std::vector<int> gatherCSR(int nRows, const std::vector<int>& rowOf, std::vector
 }
 } // namespace
 
-static std::unique_ptr<GamgHierarchy> buildHierarchy(const Mesh& m, const SolverCtl& ctl, bool forward)
+// faces: use only these internal faces of m
+static std::unique_ptr<GamgHierarchy> buildHierarchy(const Mesh& m, const SolverCtl& ctl, bool forward, const std::vector<int>* faces = nullptr)
 {
     if (ctl.agglomerator != "faceAreaPair") throw std::runtime_error("GAMG: only agglomerator faceAreaPair is supported");
     if (ctl.mergeLevels != 1) throw std::runtime_error("GAMG: only mergeLevels 1 is supported");
@@ -122,6 +136,11 @@ static std::unique_ptr<GamgHierarchy> buildHierarchy(const Mesh& m, const Solver
         const double s = std::sqrt(m.magSf[f]);
         const double x = (m.Sf[f] / s) * 1.0, y = (m.Sf[NF + f] / s) * 1.01, z = (m.Sf[2 * NF + f] / s) * 1.02;
         w[f] = std::sqrt(x * x + y * y + z * z);
+    }
+    if (faces) {
+        HostAddr a; a.n = fine.n; std::vector<double> x;
+        for (int f : *faces) { a.l.push_back(fine.l[f]); a.u.push_back(fine.u[f]); x.push_back(w[f]); }
+        fine = std::move(a); w = std::move(x);
     }
     H->L.emplace_back();
     const int maxLevels = 50;
@@ -176,7 +195,7 @@ void OFSolvers::rebind(LduAddr& addressing)
 {
     solveGraphs.clear();
     std::swap(a0, addressing);
-    H[0].reset(); H[1].reset();
+    if (!sliding) { H[0].reset(); H[1].reset(); }
     preparedDirections = 0; gamgCachedBuilt = false;
 }
 
@@ -409,6 +428,11 @@ GamgHierarchy& OFSolvers::hierarchy(bool fwd, const SolverCtl& ctl)
     return *h;
 }
 // agglomeration (cacheAgglomeration no: rebuilt by every solver construction; forward_ carries over)
+void OFSolvers::prepareCG(const SolverCtl& ctl)
+{
+    if (!ctl.cycleCG) return;
+    cgP.alloc(a0.n); cgS.alloc(4); if (ctl.cgPrecision == 32) { cgE.alloc(a0.n); cgR.alloc(a0.n); cgQ32.alloc(a0.n); } if (ctl.cgPrecision != 32 || !coefsFitFloat || ctl.relTol < 1e-3) cgQ.alloc(a0.n);
+}
 bool OFSolvers::agglomerate(const SolverCtl& ctl)
 {
     if (ctl.cacheAgglomeration && gamgCachedBuilt) return gamgCachedDir;
@@ -434,20 +458,20 @@ __global__ void kLoopStart(const double* sc, SolveState* s, LoopCtl c, CondHandl
 {
     s->nf = sc[1] + SOLVER_SMALL; s->init = sc[2] / s->nf; s->fin = s->init;
     s->iters = 0; s->singular = 0; s->wArA = 1e20; s->wArAold = 0; s->alpha = 0;
-    cudaGraphSetConditional(h, (c.minIter > 0 || !converged(s->fin, s->init, c.tol, c.relTol)) ? 1u : 0u);
+    h.set((c.minIter > 0 || !converged(s->fin, s->init, c.tol, c.relTol)) ? 1u : 0u);
 }
 // end of an iteration (sc[0] = sum|r|): while ((iters += inc) < maxIter && !converged) || iters < minIter
 // after kLoopStart and a correction of the initial guess: its residual. The tolerances stay relative to the residual kLoopStart saw.
 __global__ void kLoopGuess(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
 {
     s->fin = sc[0] / s->nf;
-    cudaGraphSetConditional(h, (!converged(s->fin, s->init, c.tol, c.relTol) || c.minIter > 0) ? 1u : 0u);
+    h.set((!converged(s->fin, s->init, c.tol, c.relTol) || c.minIter > 0) ? 1u : 0u);
 }
 __global__ void kLoopStep(const double* sc, SolveState* s, LoopCtl c, CondHandle h)
 {
-    if (s->singular) { cudaGraphSetConditional(h, 0u); return; }   // PCG checkSingularity: break
+    if (s->singular) { h.set(0u); return; }   // PCG checkSingularity: break
     s->fin = sc[0] / s->nf; s->iters += c.inc;
-    cudaGraphSetConditional(h, ((s->iters < c.maxIter && !converged(s->fin, s->init, c.tol, c.relTol)) || s->iters < c.minIter) ? 1u : 0u);
+    h.set(((s->iters < c.maxIter && !converged(s->fin, s->init, c.tol, c.relTol)) || s->iters < c.minIter) ? 1u : 0u);
 }
 
 // lduMatrix::solver::normFactor with Apsi = A psi, r = b - Apsi -> sc[1] = sum(|Apsi - t| + |b - t|), sc[2] = sum|r|
@@ -481,14 +505,15 @@ void OFSolvers::solveAsync(const double* d, const double* up, const double* lo, 
         if (lo) throw std::runtime_error("GAMG: asymmetric matrices not supported");
         if (ctl.nPreSweeps != 0 || ctl.interpolateCorrection || ctl.directSolveCoarsest || !ctl.scaleCorrection)
             throw std::runtime_error("GAMG: supported settings are nPreSweeps 0, interpolateCorrection no, scaleCorrection yes, directSolveCoarsest no");
-        if (!capturing()) {   // host build + upload, never inside a capture
+        if (sliding) { if (!usesMixedCycle(ctl) || !coloured) throw std::runtime_error("GAMG on a sliding mesh needs the low-precision V-cycle and coloured sweeps"); prepareSlidingLevels(ctl); }
+        else if (!capturing()) {   // host build + upload, never inside a capture
             hierarchy(true, ctl); hierarchy(false, ctl);
             if (usesMixedCycle(ctl)) { prepareMixedLevels(hierarchy(true, ctl), ctl, a0); prepareMixedLevels(hierarchy(false, ctl), ctl, a0);
-                if (ctl.cycleCG) { cgP.alloc(a0.n); cgS.alloc(4); if (ctl.cgPrecision == 32) { cgE.alloc(a0.n); cgR.alloc(a0.n); cgQ32.alloc(a0.n); } if (ctl.cgPrecision != 32 || !coefsFitFloat || ctl.relTol < 1e-3) cgQ.alloc(a0.n); }
+                if (ctl.cycleCG) { prepareCG(ctl); }
                 if (coefsFitFloat) { prepareFloatRows(hierarchy(true, ctl), ctl); prepareFloatRows(hierarchy(false, ctl), ctl); } }
             else if (ctl.smoother == "Chebyshev") { chebyFineNb.alloc(std::max<size_t>(a0.nF, 1)); chebyFineCoef.alloc(std::max<size_t>(a0.nF, 1)); }
         }
-        dir = agglomerate(ctl);
+        dir = sliding || agglomerate(ctl);
     } else if (ctl.name == "PCG") {
         if (lo) throw std::runtime_error("PCG needs a symmetric matrix");
         if (ctl.preconditioner != "DIC") throw std::runtime_error("PCG: only preconditioner DIC is supported");
@@ -656,7 +681,7 @@ template<class C> static void buildMixed(std::shared_ptr<MHier<C>>& h, const Gam
     if (h) return;
     h = std::make_shared<MHier<C>>();
     h->L.resize(H.L.size() - 1);
-    for (size_t k = 0; k < h->L.size(); ++k) mixedPattern(h->L[k], k ? H.L[k].addr : a0);
+    for (size_t k = 0; k < h->L.size(); ++k) { const bool pads = k < H.I.size() && H.I[k].nPads; mixedPattern(h->L[k], k ? H.L[k].addr : a0, pads ? H.I[k].pads.p : nullptr, pads ? H.I[k].nPads : 0); }
     h->Kd = int(h->L.size());
     for (int k = h->Kd - 1; k >= 1; --k) if (h->L[k].n <= DENSE_MAX) h->Kd = k;
     if (h->Kd < int(h->L.size())) h->inv.alloc(size_t(h->L[h->Kd].n) * h->L[h->Kd].n);
@@ -667,6 +692,90 @@ static void prepareMixedLevels(GamgHierarchy& H, const SolverCtl& ctl, const Ldu
 }
 
 static void prepareFloatRows(GamgHierarchy& H, const SolverCtl& ctl) { withMixed(H, ctl, [&](auto& mh) { mh.L[0].a.alloc(mh.L[0].o.n); }); }
+
+// ---------------------------------------------------------------- sliding mesh
+void OFSolvers::enableSliding(const Mesh& base, const std::vector<int>& regular, const SolverCtl& ctl)
+{
+    sliding = true; regularFace.alloc(regular.size()); regularUp.alloc(regular.size());
+    H[0].reset(); H[1] = buildHierarchy(base, ctl, true, &regular);
+    GamgHierarchy& h = *H[1]; size_t k = 1; while (k < h.L.size() && h.L[k].addr.n > DENSE_MAX) ++k;
+    if (k >= h.L.size() - (h.L.size() > 2)) k = h.L.size() - 1;
+    if (h.L[k].addr.n > DENSE_MAX) throw std::runtime_error("GAMG on a sliding mesh: the coarsest level is too large for the dense solve");
+    if (k + 1 == h.L.size()) h.L.emplace_back();   // the cycle ends at level k; nothing uses this one
+    h.I.resize(k + 1);
+}
+// entries (cell, other) of I from n keys (cell << 32 | other), each a contribution source[i] of the finer level
+static void interfaceEntries(InterfaceLevel& I, DArray<unsigned long long>& key, DArray<int>& head, int n)
+{
+    auto pol = thrust::cuda::par(thrustMemory()).on(curStream());
+    unsigned long long* k = key; int* g = I.g;
+    thrust::stable_sort_by_key(pol, k, k + n, g);
+    head.alloc(n + 1); int* h = head;
+    forEach(n + 1, [=] __device__(long i) { h[i] = i < n && (i == 0 || k[i] != k[i - 1]); });
+    I.n = thrust::reduce(pol, h, h + n);
+    thrust::exclusive_scan(pol, h, h + n + 1, h);
+    I.cell.alloc(I.n); I.other.alloc(I.n); I.up.alloc(I.n); I.gS.alloc(I.n + 1); int *c = I.cell, *o = I.other, *gS = I.gS; const int nU = I.n;
+    forEach(n, [=] __device__(long i) { if (h[i + 1] == h[i]) return; const int e = h[i]; c[e] = int(k[i] >> 32); o[e] = int(k[i] & 0xffffffffu); gS[e] = int(i); });
+    forEach(1, [=] __device__(long) { gS[nU] = n; });
+}
+void OFSolvers::updateSliding(int n, const int* face, const int* owner, const int* neighbour)
+{
+    static DArray<unsigned long long> key; static DArray<int> head, bad;
+    GamgHierarchy& h = *H[1]; auto pol = thrust::cuda::par(thrustMemory()).on(curStream()); bad.alloc(1); bad.zero(); int* nBad = bad; bool rows = true;
+    for (size_t k = 0; k < h.I.size(); ++k) {
+        InterfaceLevel& I = h.I[k]; const int m = k ? h.I[k - 1].n : 2 * n; key.alloc(m); I.g.alloc(m); unsigned long long* K = key; int* g = I.g;
+        if (k == 0) forEach(m, [=] __device__(long i) { const int e = int(i / 2); const unsigned long long a = i & 1 ? neighbour[e] : owner[e], b = i & 1 ? owner[e] : neighbour[e]; K[i] = a << 32 | b; g[i] = face[e]; });
+        else { const int *c = h.I[k - 1].cell, *o = h.I[k - 1].other, *mp = h.L[k].map; forEach(m, [=] __device__(long i) { K[i] = (unsigned long long)mp[c[i]] << 32 | (unsigned long long)mp[o[i]]; g[i] = int(i); }); }
+        interfaceEntries(I, key, head, m);
+        if (k == 0 || k + 1 == h.I.size()) continue;   // the mesh level has its own pattern, the last one is solved directly
+        if (!I.nRow) { rows = false; continue; }
+        const int *c = I.cell, *row = I.row, *cap = I.cap, *id = I.rowId; int* run = I.run; const int nE = I.n, nR = I.nRow;
+        thrust::lower_bound(pol, c, c + nE, row, row + nR, run);
+        forEach(1, [=] __device__(long) { run[nR] = nE; });
+        forEach(nE, [=] __device__(long e) { const int r = id[c[e]]; if (r < 0 || e - run[r] >= cap[r]) atomicAdd(nBad, 1); });
+    }
+    if (!rows || bad.download()[0]) {   // (again) with room for three times the entries of this position
+        for (size_t k = 1; k + 1 < h.I.size(); ++k) {
+            InterfaceLevel& I = h.I[k]; const int nC = h.L[k].addr.n;
+            std::vector<int> count(nC, 0), id(nC, -1), row, cap, run{0}, pads(nC + 1, 0);
+            for (int c : I.cell.download()) ++count[c];
+            if (I.nRow) { const auto r0 = I.row.download(), c0 = I.cap.download(); for (size_t i = 0; i < r0.size(); ++i) id[r0[i]] = c0[i]; }   // never less than before
+            for (int c = 0; c < nC; ++c) {
+                const int had = id[c]; id[c] = -1; pads[c + 1] = pads[c];
+                if (!count[c] && had < 0) continue;
+                id[c] = int(row.size()); row.push_back(c); cap.push_back(std::max(had, 3 * count[c] + 6)); run.push_back(run.back() + count[c]); pads[c + 1] += cap.back();
+            }
+            I.nRow = int(row.size()); I.nPads = pads[nC]; I.row.upload(row); I.rowId.upload(id); I.cap.upload(cap); I.run.upload(run); I.pads.upload(pads);
+        }
+        CK(cudaDeviceSynchronize()); h.m8.reset(); h.m16.reset(); h.m32.reset();
+    }
+    h.moved = true;
+}
+// columns of the interface entries in the rows with room for them
+static void interfaceColumns(const InterfaceLevel& I, const int* rs, int* col, int16_t* off)
+{
+    const int *row = I.row, *cap = I.cap, *run = I.run, *other = I.other;
+    forEach(I.nRow, [=] __device__(long r) {
+        const int c = row[r], n = run[r + 1] - run[r];
+        for (int i = 0, q = rs[c + 1] - cap[r]; i < cap[r]; ++i, ++q) {
+            const int j = i < n ? other[run[r] + i] : c; const long dl = long(j) - c;
+            col[q] = j; off[q] = dl > INT16_MIN && dl <= INT16_MAX ? int16_t(dl) : int16_t(INT16_MIN);
+        }
+    });
+}
+void OFSolvers::prepareSlidingLevels(const SolverCtl& ctl)
+{
+    GamgHierarchy& h = *H[1];
+    prepareMixedLevels(h, ctl, a0); prepareCG(ctl);
+    if (h.moved) withMixed(h, ctl, [&](auto& mh) {
+        mixedPattern(mh.L[0], a0);
+        for (size_t k = 1; k + 1 < h.I.size(); ++k) {
+            interfaceColumns(h.I[k], mh.L[k].rs, mh.L[k].col, mh.L[k].off);
+        }
+    });
+    h.moved = false;
+    if (coefsFitFloat) prepareFloatRows(h, ctl);
+}
 
 // GAMGSolver::scale: field = sf*field + (source - sf*A field)/D, sf = (field.source)/stabilise(field.A field)
 static void gamgScale(const LduView& A, double* field, double* Acf, const double* source, double* sc)
@@ -725,9 +834,17 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
     }
     // coarse matrices (agglomerateMatrix, symmetric): diag = sum fine diag (cells ascending) + 2*upper (internal faces ascending)
     int Kc = K; if (mixed) withMixed(H_, ctl, [&](auto& mh) { Kc = mh.Kd; });   // last level of the cycle
+    if (sliding && !reuseCoarse) {
+        double* ru = regularUp; const int* rf = regularFace; const double* up = A.up;
+        forEach(regularUp.n, [=] __device__(long i) { ru[i] = up[rf[i]]; });
+        for (int k = 0; k <= Kc; ++k) {
+            InterfaceLevel& I = H_.I[k]; const double* f = k ? H_.I[k - 1].up.p : up; double* u = I.up; const int *gS = I.gS, *g = I.g;
+            forEach(I.n, [=] __device__(long e) { double s = 0; for (int q = gS[e]; q < gS[e + 1]; ++q) s += f[g[q]]; u[e] = s; });
+        }
+    }
     if (!reuseCoarse) for (int k = 1; k <= Kc; ++k) {
         const double* fd = k == 1 ? A.d : L[k - 1].d.p;
-        const double* fu = k == 1 ? A.up : L[k - 1].up.p;
+        const double* fu = k > 1 ? L[k - 1].up.p : sliding ? regularUp.p : A.up;
         GLevel& g = L[k];
         const int *gcS = g.gcS, *gc = g.gc, *giS = g.giS, *gi = g.gi, *gfS = g.gfS, *gf = g.gf;
         double *cd = g.d, *cu = g.up;
@@ -750,8 +867,8 @@ void OFSolvers::gamg(const LduView& A, const double* b, double* psi, const Solve
             prepareChebyshev(lv(k), L[k].rD, L[k].chebyBound, L[k].chebyNb.p, L[k].chebyCoef.p);
     }
     if (mixed && !reuseCoarse) withMixed(H_, ctl, [&](auto& mh) {
-        for (int k = 1; k < Kc; ++k) mixedFill(mh.L[k], lv(k), L[k].chebyBound, false);
-        if (Kc < K) denseInverse(lv(Kc), mh.L[Kc].d, mh.inv);
+        for (int k = 1; k < Kc; ++k) mixedFill(mh.L[k], lv(k), L[k].chebyBound, false, sliding ? InterfaceRows{H_.I[k].rowId, H_.I[k].run, H_.I[k].up} : InterfaceRows{});
+        if (Kc < K) { if (sliding) denseInverse(lv(Kc), mh.L[Kc].d, mh.inv, H_.I[Kc].n, H_.I[Kc].cell, H_.I[Kc].other, H_.I[Kc].up); else denseInverse(lv(Kc), mh.L[Kc].d, mh.inv); }
     });
     kLoopStart<<<1, 1, 0, curStream()>>>(sc, st, lc, h);
     if (mixed && ctl.cycleCG) {

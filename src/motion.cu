@@ -120,13 +120,16 @@ std::vector<int> slidingColouring(const Mesh& b, const std::vector<int>& regular
 
 void exclusiveScan(int* p, long n)
 {
-    thrust::exclusive_scan(thrust::cuda::par.on(curStream()), p, p + n, p);
+    thrust::exclusive_scan(thrust::cuda::par(thrustMemory()).on(curStream()), p, p + n, p);
 }
 } // namespace
 
 bool Simple::gpuMotionPossible() const
 {
-    if (!sliding || !pressureSolve || std::getenv("GF_CPU_MOTION")) return false;
+    if (!sliding || std::getenv("GF_CPU_MOTION")) return false;
+    // the native pressure solver: only its low-precision V-cycle has levels for sliding meshes (OFSolvers::enableSliding)
+    if (!pressureSolve) for (const SolverCtl* c : {&cfg.solP, &cfg.solPFinal, &cfg.solPcorr})
+        if (!ofs.coloured || c->name != "GAMG" || c->smoother != "Chebyshev" || c->cyclePrecision == 64) return false;
     for (const SolverCtl* c : {&cfg.solU, &cfg.solK, &cfg.solOmega, &cfg.solGamma, &cfg.solUFinal, &cfg.solKFinal, &cfg.solOmegaFinal, &cfg.solGammaFinal})
         if (c->name == "GAMG") return false;
     return true;
@@ -219,6 +222,8 @@ void Simple::prepareGpuMotion()
         std::printf("GPU motion: mesh positions computed on the GPU during the run, %s\n",
                     background ? "in the background, one step ahead" : "each when its step needs it");
     }
+    if (!pressureSolve) ofs.enableSliding(b, s.regular(), cfg.solP);
+    hostLoops() = true;
     CK(cudaDeviceSynchronize());
     size_t freeAfter; CK(cudaMemGetInfo(&freeAfter, &total));
     gpu = g;
@@ -259,7 +264,7 @@ void Simple::assembleOnGpu()
     const double *sSf = g.Sf, *sCf = g.Cf, *scv = g.cv, *smag = g.magSf, *sw = g.w, *sdc = g.dc, *sndc = g.ndc, *sC = g.C, *sreg = g.sweptReg, *sbnd = g.sweptB;
     const FaceGeo *cGeo = P.cGeo, *bGeo = P.bGeo;
     const FaceCore *cCore = P.cCore, *bCore = P.bCore;
-    const bool derive = g.derive;
+    const bool derive = g.derive; int* regFace = ofs.sliding ? ofs.regularFace.p : nullptr;
     // cell centres first: the recomputed interface geometry needs those of this position
     const int8_t* zone = d.zone;
     forEach(nC, [=] __device__(long c) {
@@ -319,7 +324,7 @@ void Simple::assembleOnGpu()
             own[f] = cOwn[lo]; nei[f] = cNei[lo]; base[f] = -1;
             if (derive) coreFace(int(f), cCore[lo], cOwn[lo], cNei[lo]); else ofFace(int(f), cGeo[lo]);
         }
-        else { const int i = int(f) - lo, bf = reg[i]; own[f] = bOwn[bf]; nei[f] = bNei[bf]; copyFace(int(f), bf); swept[f] = sreg[i]; }
+        else { const int i = int(f) - lo, bf = reg[i]; if (regFace) regFace[i] = int(f); own[f] = bOwn[bf]; nei[f] = bNei[bf]; copyFace(int(f), bf); swept[f] = sreg[i]; }
     });
     forEach(nB, [=] __device__(long j) {
         const int to = nI + int(j);
@@ -406,6 +411,7 @@ void Simple::assembleOnGpu()
     movingMesh->nInternalFaces = nI; movingMesh->nFaces = nF;
     for (auto& p : movingMesh->patches) p.start = nI + p.bstart;
     ofs.rebind(a);
+    if (ofs.sliding) ofs.updateSliding(nCp, P.cSlot, P.cOwn, P.cNei);
     sliding->stats.nCouples = nCp; sliding->stats.uncovered = P.uncovered;
     motionTimer.lap("solver objects");
     if (std::getenv("GF_MOTION_CHECK")) checkGpuMesh();
@@ -483,6 +489,8 @@ void Simple::relabel()
     for (Field* f : {&U, &p, &k, &omega, &nut, &gam}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
     for (auto* a : {&U0, &U00, &U000, &k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &Pklim, &fdTilda}) permute(*a, cp);
     for (auto& [name, f] : derivedTmp) { permute(f.in, cp); permute(f.b, bp); }
+    DArray<float> t32;
+    for (auto& a : pGuess) { t32.copyFrom(a); const float* s = t32; float* d = a; const int* q = cp; forEach(a.n, [=] __device__(long i) { d[q[i]] = s[i]; }); }
     permute(Ub0, bp); permute(Ub00, bp); permute(Ub000, bp);
     CK(cudaDeviceSynchronize());
 }

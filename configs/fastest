@@ -2,7 +2,7 @@
 // Options given on the command line win over the file. Precisions are in bits.
 
 pressureSolver      auto;         // auto | default | amgx | exact | chebyshev
-                                  //   auto: chebyshev, but amgx for a moving mesh (mesh motion then stays on the GPU)
+                                  //   auto: chebyshev. A moving mesh: amgx if pressureVcycle is 64 or sweeps are ordered
                                   //   default: amgx
 sweeps              coloured;     // coloured | ordered (OpenFOAM's cell order) Gauss-Seidel and DIC sweeps
 
@@ -34,4 +34,5 @@ transient
 }
 
 // Always FP64: fields, fluxes, matrix diagonals, right-hand sides, and the residual each solve starts from.
-// Moving meshes and IDDES have FP64 assembly only: the *Assembly, *Matrix and *Sweeps entries are ignored there.
+// IDDES has FP64 assembly only: the *Assembly, *Matrix and *Sweeps entries are ignored there. So has a moving mesh whose motion runs on the
+// CPU (gfrun says so at the start).

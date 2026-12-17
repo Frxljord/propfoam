@@ -166,7 +166,7 @@ static void applySettings(RunOptions& o, const CaseConfig& cfg)
     o.coloured |= coloured;
     const std::string solver = choice("pressureSolver", {"auto", "default", "amgx", "exact", "chebyshev"});
     if (o.pBackend.empty() && o.amgxConfig.empty() && o.pSmoother.empty()) {
-        if (solver == "auto" && !cfg.moving) o.pBackend = "chebyshev";   // a moving mesh: the native GAMG would keep the mesh motion on the CPU
+        if (solver == "auto" && (!cfg.moving || (vcycle != 64 && o.coloured))) o.pBackend = "chebyshev";   // a moving mesh: the FP64 V-cycle would keep the mesh motion on the CPU
         if (solver != "auto" && solver != "default") o.pBackend = solver;
     }
     if (o.pBackend == "chebyshev" || o.pSmoother == "Chebyshev") { if (!o.pPrecision) o.pPrecision = vcycle; }   // the V-cycle entries are for Chebyshev
@@ -440,9 +440,9 @@ static int run(int argc, char** argv)
     const bool assembly32 = o.assembly.any32() && S.enableFast(o.assembly);
     if (cfg.moving) {
         S.moverMode = o.mover == "online" ? Simple::MoverMode::Online : o.mover == "background" ? Simple::MoverMode::Background : Simple::MoverMode::Precompute;
-        if (!S.gpuMotionPossible() && o.mover != "precompute") throw UsageError("--mover " + o.mover + " needs GPU mesh motion (--p-backend amgx)");
+        if (!S.gpuMotionPossible() && o.mover != "precompute") throw UsageError("--mover " + o.mover + " needs GPU mesh motion: --p-backend amgx, or -fastest");
         if (S.gpuMotionPossible()) S.prepareGpuMotion();
-        else std::printf("mesh motion on the CPU: GPU motion needs --p-backend amgx (the native GAMG solvers agglomerate on the host)\n");
+        else std::printf("mesh motion on the CPU: GPU motion needs --p-backend amgx or -fastest (the other native GAMG solvers agglomerate on the host), and no GAMG for U, k, omega and gammaInt\n");
     }
     S.iter = cfg.transient ? 0 : std::stoi(o.start); S.timing = o.timing && !cfg.transient;
     CK(cudaDeviceSynchronize());
@@ -451,7 +451,7 @@ static int run(int argc, char** argv)
     if (!o.settings.empty()) {
         const AssemblyPrecision a = assembly32 ? o.assembly : AssemblyPrecision{};
         std::printf("settings %s: %s sweeps | assembly: momentum %d, pressure %d, turbulence %d bits%s | pressure: matrix %d, V-cycle %d bits%s\n", o.settings.c_str(), o.coloured ? "coloured" : "ordered",
-                    a.momentum, a.pressure, a.turbulence, o.assembly.any32() && !assembly32 ? " (moving meshes and IDDES: FP64 only)" : "", a.pressureMatrix, o.pPrecision ? o.pPrecision : 64, cfg.solP.cycleGuess ? ", CG from the previous step's correction" : cfg.solP.cycleCG ? ", CG" : "");
+                    a.momentum, a.pressure, a.turbulence, o.assembly.any32() && !assembly32 ? " (IDDES and mesh motion on the CPU: FP64 only)" : "", a.pressureMatrix, o.pPrecision ? o.pPrecision : 64, cfg.solP.cycleGuess ? ", CG from the previous step's correction" : cfg.solP.cycleCG ? ", CG" : "");
     }
 
     const std::string outDir = cs + "/gf";

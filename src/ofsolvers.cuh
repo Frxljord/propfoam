@@ -34,6 +34,12 @@ public:
     // new face addressing for the same cells (moving mesh): work arrays are kept, everything that depends on
     // the addressing is dropped. `addressing` receives the old arrays, to be filled again for the next step.
     void rebind(LduAddr& addressing);
+    // Low-precision GAMG on a sliding mesh. The cells never change, so the levels are built once, from the faces that do not slide
+    // (both sides apart); updateSliding() sets the couplings across the interface of each position.
+    // face: their indices; regular face i is face regularFace[i] of the current addressing (to be filled by the caller).
+    void enableSliding(const Mesh& base, const std::vector<int>& regular, const SolverCtl& ctl);
+    void updateSliding(int n, const int* face, const int* owner, const int* neighbour);
+    bool sliding = false; DArray<int> regularFace; DArray<double> regularUp;
     // solve (d + offdiag) psi = b; up/lo per internal face (lo == nullptr: symmetric).
     // solveAsync: no host synchronisation; performance goes to st (device). Each distinct call site is
     // recorded once as a CUDA graph with device-side convergence loops; inside an enclosing capture it is
@@ -59,6 +65,8 @@ public:  // (extended __device__ lambdas need public enclosing functions)
                 double* bPrime, double* rA, int nSweeps, bool rDready,
                 const double* chebyBound = nullptr, int chebyDegree = 3, double chebyRatio = 20);
     void normFactor(const LduView& A, const double* b, const double* psi, double* Apsi, double* r);
+    void prepareCG(const SolverCtl& ctl);
+    void prepareSlidingLevels(const SolverCtl& ctl);
     GamgHierarchy& hierarchy(bool forwardStart, const SolverCtl& ctl);
 
     const Mesh& mesh;

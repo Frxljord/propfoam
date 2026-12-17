@@ -147,7 +147,7 @@ public:
     void timeStep();
     void storeOldTimes();
     void moveMesh();
-    // mesh motion on the GPU (motion.cu); needs an external pressure solver (GAMG agglomerates on the host)
+    // mesh motion on the GPU (motion.cu); needs AMGX or the low-precision V-cycle (see gpuMotionPossible)
     std::shared_ptr<GpuMotion> gpu;
     DArray<int> faceBase, faceBaseOld, faceWhere;   // base-mesh face of every current face (-1: interface)
     DArray<double> UfOld, UfOld0, UfOld00;
@@ -165,6 +165,7 @@ public:
     void movingWallVelocity(double angleStep);
     void updateSlipWalls();
     void makeFaceVelocity();
+    void makeRelative(bool lastOfStep);
     void fluxFromFaceVelocity();
     void correctFlux();
     void computeDdtFlux();
@@ -196,7 +197,7 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void updateTotalPressure();
     void solvePressureEquation(const double* rq, int corr, int nCorr);
     void relaxPressure();
-    void correctVelocity(const double* rq);
+    void correctVelocity(const double* rq, bool lastCorr);
     // ---- turbulence.cu
     void turbulence();
     SST sst() const;
@@ -216,7 +217,8 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void computeTransitionOnset();
     void solveGammaEquation();
     void computePkLimiter();
-    // ---- fast.cu: the same equations with mixed-precision assembly (steady runs)
+    // ---- fast.cu: the same equations with mixed-precision assembly
+    void updateFast();
     bool enableFast(const AssemblyPrecision& p);   // false: not available for this case, nothing changed
     std::vector<DArray<float>> pGuess; int nPSolves = 0;   // SolverCtl::cycleGuess: one per pressure solve of a time step
     float* pressureGuess(const SolverCtl& ctl);

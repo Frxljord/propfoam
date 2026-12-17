@@ -103,9 +103,11 @@ The precision of each step and the solver choices that go with it are read from 
 | `pressureCGVectors` | 64, 32 |
 | `pressureCG`, `pressureGuess`, `pressureCoarseSweeps`, `pressureSolver`, `sweeps` | Solver choices, explained in the file |
 
-`steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. Moving meshes and IDDES always use FP64 assembly, and moving meshes keep AMGX.
+`steady`, `transient` and `moving` blocks replace entries for one kind of run. Options on the command line win over the file. Unknown entries and combinations that cannot work are errors. IDDES always uses FP64 assembly.
 
-The equations, schemes, boundary conditions and convergence criteria are those of the case. Fields, fluxes, matrix diagonals and the residual each solve starts from are always FP64. Steady results differ from the FP64 path by rounding. Transient results also differ within the solver tolerances, because the solvers stop at different points: all velocity components are swept until the last one has converged, and the pressure solver is another one. With tight tolerances and fixed sweep counts the two paths agreed to 6e-7 in thrust. Use `-fp64` for OpenFOAM regression work.
+Moving meshes use the same settings as other transient runs. The multigrid levels are built once, without the sliding interface, and the couplings across it are updated at every step. On a 2.7M-cell propeller with a sliding interface (0.5 degrees per step, 3 outer and 2 pressure correctors, GPU shared with other jobs), `-fastest` took 0.45 s per step, against 2.2 s with AMGX and FP64 assembly. With tight tolerances the two agree to 1e-6 in thrust. At a high Courant number, check the `Final` tolerance of `U`: on a 6.6M-cell mesh at Courant numbers above 1000, `1e-7` was too loose for a reproducible start-up in FP64 as well, and `1e-9` was enough.
+
+The equations, schemes, boundary conditions and convergence criteria are those of the case. Fields, fluxes, matrix diagonals and the residual each solve starts from are always FP64. Steady results differ from the FP64 path by rounding. Transient results also differ within the solver tolerances, because the pressure solver is another one and stops at a different point. With tight tolerances and fixed sweep counts the two paths agreed to 6e-7 in thrust. Use `-fp64` for OpenFOAM regression work.
 
 Run time, 2,668,414 cells, RTX PRO 4500 Blackwell, otherwise idle GPU, median of 60 iterations or steps (30 for transient `gfrun -fp64`):
 
