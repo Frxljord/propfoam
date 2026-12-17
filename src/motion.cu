@@ -486,8 +486,8 @@ void Simple::relabel()
         const double* s = tmp; double* d = a; const int* q = perm;
         forEach(n, [=] __device__(long i) { for (int c = 0; c < nComp; ++c) d[c * n + q[i]] = s[c * n + i]; });
     };
-    for (Field* f : {&U, &p, &k, &omega, &nut, &gam}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
-    for (auto* a : {&U0, &U00, &U000, &k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &Pklim, &fdTilda}) permute(*a, cp);
+    for (Field* f : {&U, &p, &k, &omega, &nut, &gam, &nuTilda}) { permute(f->in, cp); permute(f->b, bp); permute(f->ref, bp); permute(f->vf, bp); }
+    for (auto* a : {&U0, &U00, &U000, &k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &nt0, &nt00, &nt000, &Pklim, &fdTilda}) permute(*a, cp);
     for (auto& [name, f] : derivedTmp) { permute(f.in, cp); permute(f.b, bp); }
     DArray<float> t32;
     for (auto& a : pGuess) { t32.copyFrom(a); const float* s = t32; float* d = a; const int* q = cp; forEach(a.n, [=] __device__(long i) { d[q[i]] = s[i]; }); }

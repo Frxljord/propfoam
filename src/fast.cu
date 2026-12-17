@@ -23,7 +23,7 @@ namespace gf {
 bool Simple::enableFast(const AssemblyPrecision& p_)
 {
     prec = p_;
-    if (cfg.iddes || (cfg.moving && !gpuMotionPossible())) return false;
+    if (cfg.iddes || cfg.salsa || (cfg.moving && !gpuMotionPossible())) return false;
     auto F = std::make_shared<FastData>();
     DM mm = m; const int nC = m.nC, nB = m.nB, nI = m.nI;
     for (auto* a : {&F->gU}) a->alloc(9 * size_t(nC));

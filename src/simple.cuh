@@ -96,7 +96,7 @@ public:
 
     // state (public for tests)
     const Mesh& hm; DeviceMesh dmesh; DM m; CaseConfig cfg;
-    Field U, p, k, omega, nut, gam, yF;
+    Field U, p, k, omega, nut, gam, yF, nuTilda;   // nuTilda: SpalartAllmarasSALSA only (then k, omega, gam are unused)
     DArray<double> phi, Pklim, pPrevIn, pPrevB;
     // stage outputs exposed to tests
     DArray<double> gradU, gradUb;           // 9*nC, 9*nB (cellLimited grad(U) used in UEqn)
@@ -104,7 +104,7 @@ public:
     void buildLeastSquares();
     DArray<double> rAtU, H1c;               // SIMPLEC: 1/(1/rAU - H1) and H1 (cell values)
     DArray<double> rAU, HbyA, HbyAb, phiHbyA, Hcell;
-    Matrix MU, MU2, Mp, Mk, Momega, Mgam;
+    Matrix MU, MU2, Mp, Mk, Momega, Mgam, Mnu;
     // turbulence intermediates (exposed for tests)
     DArray<double> divU, tGradU, tGradUb, S2, S2b, GbyNu0, G, CDk, CDkb, F1, F1b, F23, F23b;
     DArray<double> gVort, gS, gdVdy;
@@ -140,7 +140,7 @@ public:
     template <class T> const T& forThisCorrector(const T& value, const T& finalValue) const { return cfg.transient && finalOuter ? finalValue : value; }
     Field urel, un;   // gammaInt: velocity relative to the rotating frame, and its wall-normal component
     void recordHostSolve(SolveState* st, const Perf& P);
-    DArray<double> U0, U00, U000, Ub0, Ub00, Ub000, k0, k00, k000, om0, om00, om000, ga0, ga00, ga000, phi0, phi00, phi000, Uf, Uf0, Uf00, Uf000, meshPhi, ddtFlux;
+    DArray<double> U0, U00, U000, Ub0, Ub00, Ub000, k0, k00, k000, om0, om00, om000, ga0, ga00, ga000, nt0, nt00, nt000, phi0, phi00, phi000, Uf, Uf0, Uf00, Uf000, meshPhi, ddtFlux;
     Field pcorr;
     void allocMeshArrays();
     void initTransient();
@@ -217,6 +217,9 @@ public:  // (extended __device__ lambdas require public enclosing functions)
     void computeTransitionOnset();
     void solveGammaEquation();
     void computePkLimiter();
+    // ---- salsa.cu: SpalartAllmarasSALSA
+    void salsaTurbulence();
+    void correctNutSalsa();     // nut = nuTilda fv1 (and the nut wall treatment)
     // ---- fast.cu: the same equations with mixed-precision assembly
     void updateFast();
     bool enableFast(const AssemblyPrecision& p);   // false: not available for this case, nothing changed

@@ -92,8 +92,14 @@ void Simple::readFields(const std::string& dir, const std::string& initDir)
         }
         F.in.upload(in); F.b.upload(b); F.ref.upload(ref); F.kind.upload(kd); F.hkind = kd; F.vf.zero();
     };
-    load(U, "U"); load(p, "p"); load(k, "k"); load(omega, "omega"); load(nut, "nut");
-    if (cfg.transition) load(gam, "gammaInt");
+    load(U, "U"); load(p, "p");
+    if (cfg.salsa) load(nuTilda, "nuTilda"); else { load(k, "k"); load(omega, "omega"); }
+    load(nut, "nut");
+    if (cfg.salsa) {   // gamma = 1: unused
+        std::vector<double> in(nC, 1.0), b(nB, 1.0); std::vector<int8_t> kd(nB, BC_ZEROGRAD);
+        gam.in.upload(in); gam.b.upload(b); gam.kind.upload(kd); gam.hkind = kd;
+    }
+    else if (cfg.transition) load(gam, "gammaInt");
     else {   // gamma = 1 everywhere is plain kOmegaSST's k equation
         std::vector<double> in(nC, 1.0), b(nB, 1.0); std::vector<int8_t> kd(nB, BC_ZEROGRAD);
         gam.in.upload(in); gam.b.upload(b); gam.kind.upload(kd); gam.hkind = kd;
@@ -373,7 +379,8 @@ void Simple::write(const std::string& dir)
         writeVolField(dir + "/" + name, name, cls, dims, nc, iv, pinfo, pv, bcDicts.count(name) ? &bcDicts.at(name) : nullptr);
     };
     out(U, "U", "volVectorField", "[0 1 -1 0 0 0 0]"); out(p, "p", "volScalarField", "[0 2 -2 0 0 0 0]");
-    out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]");
+    if (cfg.salsa) out(nuTilda, "nuTilda", "volScalarField", "[0 2 -1 0 0 0 0]");
+    else { out(k, "k", "volScalarField", "[0 2 -2 0 0 0 0]"); out(omega, "omega", "volScalarField", "[0 0 -1 0 0 0 0]"); }
     out(nut, "nut", "volScalarField", "[0 2 -1 0 0 0 0]"); if (cfg.transition) out(gam, "gammaInt", "volScalarField", "[0 0 0 0 0 0 0]");
     for (auto& [name, f] : derivedTmp)
         out(f, name.c_str(), name == "wallShearStress" ? "volVectorField" : "volScalarField",

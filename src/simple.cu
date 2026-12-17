@@ -215,8 +215,8 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
         for (int d = 0; d < 3; ++d) if (hm.periodic.sign[d] < 0 && cfg.Omega[d] != 0)
             throw std::runtime_error("periodic half domain: the MRF axis differs from the periodic rotationAxis");
     }
-    U.alloc(3, nC, nB); p.alloc(1, nC, nB); k.alloc(1, nC, nB); omega.alloc(1, nC, nB); nut.alloc(1, nC, nB); gam.alloc(1, nC, nB); yF.alloc(1, nC, nB);
-    U.gs = cfg.gradU; p.gs = cfg.gradP; k.gs = cfg.gradK; omega.gs = cfg.gradOmega; gam.gs = cfg.gradGamma; nut.gs = yF.gs = cfg.gradDefault;
+    U.alloc(3, nC, nB); p.alloc(1, nC, nB); k.alloc(1, nC, nB); omega.alloc(1, nC, nB); nut.alloc(1, nC, nB); gam.alloc(1, nC, nB); yF.alloc(1, nC, nB); nuTilda.alloc(1, nC, nB);
+    U.gs = cfg.gradU; p.gs = cfg.gradP; k.gs = cfg.gradK; omega.gs = cfg.gradOmega; gam.gs = cfg.gradGamma; nuTilda.gs = cfg.gradNuTilda; nut.gs = yF.gs = cfg.gradDefault;
     Pklim.alloc(nC); Pklim.zero(); pPrevIn.alloc(nC); pPrevB.alloc(nB);
     gradU.alloc(9 * size_t(nC)); gradUb.alloc(9 * size_t(nB)); tGradU.alloc(9 * size_t(nC)); tGradUb.alloc(9 * size_t(nB));
     rAU.alloc(nC); rAtU.alloc(nC); H1c.alloc(nC); HbyA.alloc(3 * size_t(nC)); HbyAb.alloc(3 * size_t(nB)); Hcell.alloc(3 * size_t(nC));
@@ -247,7 +247,7 @@ Simple::Simple(const Mesh& mesh, const std::string& caseDir, const std::string& 
         hmax.upload(h); delta.upload(d);
     }
     // turbulence model construction: bound(k), bound(omega); validate() -> correctNut()
-    bound(k, cfg.kMin); bound(omega, cfg.omegaMin);
+    if (cfg.salsa) bound(nuTilda, cfg.nuTildaMin); else { bound(k, cfg.kMin); bound(omega, cfg.omegaMin); }
     correctNutInitial();
     if (cfg.transient) initTransient();
 }
@@ -257,10 +257,10 @@ void Simple::allocMeshArrays()
 {
     const int nF = m.nF, nB = m.nB;
     bool used = !cfg.moving;   // a moving mesh needs them again at every step: only if a scheme uses them
-    for (const GradSpec& g : {U.gs, p.gs, k.gs, omega.gs, gam.gs, nut.gs, yF.gs, cfg.gradDefault}) used |= g.base == 1;
+    for (const GradSpec& g : {U.gs, p.gs, k.gs, omega.gs, gam.gs, nuTilda.gs, nut.gs, yF.gs, cfg.gradDefault}) used |= g.base == 1;
     if (used) buildLeastSquares();
     phiHbyA.alloc(nF);
-    MU.alloc(3, m, true); if (!fast || prec.momentum != 32) MU2.alloc(3, m, true); Mp.alloc(1, m, false); Mk.alloc(1, m, true); Momega.alloc(1, m, true); Mgam.alloc(1, m, true);
+    MU.alloc(3, m, true); if (!fast || prec.momentum != 32) MU2.alloc(3, m, true); Mp.alloc(1, m, false); Mk.alloc(1, m, true); Momega.alloc(1, m, true); Mgam.alloc(1, m, true); if (cfg.salsa) Mnu.alloc(1, m, true);
     Mp.ffc.free();
     sTmp.alloc(std::max(2 * size_t(nF), 9 * size_t(nB))); fTmp.alloc(3 * size_t(nF)); fTmp3.alloc(9 * size_t(nB) + 9);
 }

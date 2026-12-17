@@ -316,7 +316,7 @@ struct RunLog {
     bool transient;
     RunLog(const std::string& dir, bool transient_) : lg(dir + "/log.csv"), fo(dir + "/forces.csv"), transient(transient_)
     {
-        lg << "iter,time_s,Ux,Uy,Uz,p,k,omega,gammaInt,itU,itP,itK,itOmega,itGamma,pFinal,pUnconverged\n";
+        lg << "iter,time_s,Ux,Uy,Uz,p,k,omega,gammaInt,itU,itP,itK,itOmega,itGamma,pFinal,pUnconverged,nuTilda,itNuTilda\n";
         fo << (transient ? "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz,time,CoMax,uncovered\n" : "iter,Fx,Fy,Fz,Fpz,Fvz,Mx,My,Mz\n");
         fo.precision(10);
     }
@@ -328,7 +328,8 @@ struct RunLog {
         int pUnconverged = 0;
         for (auto& s : S.perf.all["p"]) pUnconverged += !converged(s.fin, s.init, pCtl.tol, pCtl.relTol);
         lg << ',' << it("Ux") << ',' << it("p") << ',' << it("k") << ',' << it("omega") << ',' << it("gammaInt")
-           << ',' << S.perf.all["p"].back().fin << ',' << pUnconverged << '\n';
+           << ',' << S.perf.all["p"].back().fin << ',' << pUnconverged
+           << ',' << S.perf.first["nuTilda"].init << ',' << it("nuTilda") << '\n';
     }
     void forces(const Simple& S, const Loads& L, double uncovered)
     {
@@ -350,14 +351,14 @@ struct Probe {
         if (c >= hm.nCells) throw UsageError("probe cell outside mesh");
         cell = c;
         out.open(dir + "/probe.csv"); out.precision(17);
-        out << "iter,Ux,Uy,Uz,p,k,omega,nut,gammaInt\n";
+        out << "iter,Ux,Uy,Uz,p,k,omega,nut,gammaInt,nuTilda\n";
         std::printf("probe cell %d at (%.17g %.17g %.17g)\n", c, hm.C[c], hm.C[hm.nCells + c], hm.C[2 * hm.nCells + c]);
     }
     void write(Simple& S, int nCells)
     {
         if (!out.is_open()) return;
         out << S.iter;
-        for (Field* field : {&S.U, &S.p, &S.k, &S.omega, &S.nut, &S.gam})
+        for (Field* field : {&S.U, &S.p, &S.k, &S.omega, &S.nut, &S.gam, &S.nuTilda})
             for (int c = 0; c < field->nComp; ++c) {
                 double value;
                 CK(cudaMemcpy(&value, field->in.p + c * nCells + cell, sizeof(double), cudaMemcpyDeviceToHost));
@@ -518,7 +519,8 @@ static int run(int argc, char** argv)
             S.write(timesDir + "/" + name); nextWrite += cfg.writeDeltaT;
         }
         if (!cfg.transient && !o.quiet && doF && (S.iter % 50 == 0 || n == 0))
-            std::printf("it %5d  %7.2fs  Ux %.2e p %.2e (it %3d) k %.2e w %.2e g %.2e  Fz %.5f Mz %.6f\n", S.iter, el, P["Ux"].init, P["p"].init, pIters(),
+            if (cfg.salsa) std::printf("it %5d  %7.2fs  Ux %.2e p %.2e (it %3d) nuTilda %.2e  Fz %.5f Mz %.6f\n", S.iter, el, P["Ux"].init, P["p"].init, pIters(), P["nuTilda"].init, L.F(2), L.M(2));
+            else std::printf("it %5d  %7.2fs  Ux %.2e p %.2e (it %3d) k %.2e w %.2e g %.2e  Fz %.5f Mz %.6f\n", S.iter, el, P["Ux"].init, P["p"].init, pIters(),
                         P["k"].init, P["omega"].init, P["gammaInt"].init, L.F(2), L.M(2));
         if (!o.fixedIters && S.converged()) { conv = true; std::printf("residualControl satisfied at iteration %d\n", S.iter); break; }
     }

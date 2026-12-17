@@ -52,6 +52,7 @@ SST Simple::sst() const
 // ===================================================================== nut
 void Simple::correctNutInitial()
 {
+    if (cfg.salsa) { correctNutSalsa(); return; }
     gradField(U, gradU, gradUb);
     const int nC = m.nC, nB = m.nB;
     const double *gi = gradU, *gb = gradUb; double *s2 = S2, *s2b = S2b;
@@ -94,6 +95,7 @@ void Simple::correctNutWall()
 // ===================================================================== k-omega SST
 void Simple::turbulence()
 {
+    if (cfg.salsa) { salsaTurbulence(); return; }
     StageClock clock(timing, stageTime);
     stage("T.start");
     computeDivU();

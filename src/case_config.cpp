@@ -72,8 +72,22 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             if (model != "kOmegaSSTGammaIDDES") throw std::runtime_error("LESModel must be kOmegaSSTGammaIDDES, got " + model);
             if (ras.word("delta") != "IDDESDelta") throw std::runtime_error("LES delta must be IDDESDelta");
         }
+        else if (model == "SpalartAllmarasSALSA") { c.salsa = true; c.transition = false; }
+        else if (model == "SpalartAllmaras") {   // OpenFOAM's Spalart-Allmaras: SALSA with its modifications off, and Cb2 = 0.622
+            c.salsa = true; c.transition = false; c.useGamma = c.useSmod = c.useRmod = false; c.saCb2 = 0.622;
+        }
         else if (model == "kOmegaSST") c.transition = false;
-        else if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSST or kOmegaSSTGamma, got " + model);
+        else if (model != "kOmegaSSTGamma" && model != "kOmegaSSTGammaDump") throw std::runtime_error("RASModel must be kOmegaSST, kOmegaSSTGamma, SpalartAllmaras or SpalartAllmarasSALSA, got " + model);
+        if (c.salsa) {   // coefficients and switches: in the RAS dictionary and/or <model>Coeffs
+            const Entry* ce = ras.find(model + "Coeffs");
+            for (const Dict* d : {&ras, ce && ce->isDict() ? ce->dict.get() : static_cast<const Dict*>(nullptr)}) {
+                if (!d) continue;
+                auto rd = [&](const char* k, double& v) { if (d->find(k)) v = d->scalar(k); };
+                rd("sigmaNut", c.saSigma); rd("kappa", c.saKappa); rd("Cb1", c.saCb1); rd("Cb2", c.saCb2); rd("Cw2", c.saCw2); rd("Cw3", c.saCw3);
+                rd("Cv1", c.saCv1); rd("Cs", c.saCs); rd("Ct3", c.saCt3); rd("Ct4", c.saCt4); rd("rhoInf", c.saRhoInf);
+                c.saFt2 = switchOr(*d, "ft2", c.saFt2); c.useSmod = switchOr(*d, "useSmod", c.useSmod); c.useRmod = switchOr(*d, "useRmod", c.useRmod); c.useGamma = switchOr(*d, "useGamma", c.useGamma);
+            }
+        }
         c.kMin = ras.scalarOr("kMin", SMALL); c.omegaMin = ras.scalarOr("omegaMin", SMALL);
         const Entry* ce = ras.find(c.iddes ? "kOmegaSSTGammaIDDESCoeffs" : c.transition ? "kOmegaSSTGammaCoeffs" : "kOmegaSSTCoeffs");
         if (ce && ce->isDict()) {
@@ -131,7 +145,7 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         c.gradDefault = parseGradScheme(norm(gsd.find("default")), "gradSchemes/default");
         auto gradFor = [&](const char* key, const GradSpec& dflt) { const Entry* e = gsd.find(key); return e ? parseGradScheme(norm(e), std::string("gradSchemes/") + key) : dflt; };
         c.gradP = gradFor("grad(p)", c.gradDefault); c.gradU = gradFor("grad(U)", c.gradDefault);
-        c.gradK = gradFor("grad(k)", c.gradDefault); c.gradOmega = gradFor("grad(omega)", c.gradDefault); c.gradGamma = gradFor("grad(gammaInt)", c.gradDefault);
+        c.gradK = gradFor("grad(k)", c.gradDefault); c.gradOmega = gradFor("grad(omega)", c.gradDefault); c.gradGamma = gradFor("grad(gammaInt)", c.gradDefault); c.gradNuTilda = gradFor("grad(nuTilda)", c.gradDefault);
         // "bounded" is optional on every convection scheme
         auto conv = [&](const char* key, bool& bounded) {
             std::string got = norm(s.sub("divSchemes").find(key));
@@ -150,8 +164,11 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             }
             throw std::runtime_error(std::string("unsupported scheme divSchemes/") + key + ": '" + got + "' (supported: 'bounded Gauss upwind', 'bounded Gauss linearUpwind " + grad + "')");
         };
-        convScheme("div(phi,k)", "grad(k)", c.kLinearUpwind, c.boundedK);
-        convScheme("div(phi,omega)", "grad(omega)", c.omegaLinearUpwind, c.boundedOmega);
+        if (c.salsa) convScheme("div(phi,nuTilda)", "grad(nuTilda)", c.nuTildaLinearUpwind, c.boundedNuTilda);
+        else {
+            convScheme("div(phi,k)", "grad(k)", c.kLinearUpwind, c.boundedK);
+            convScheme("div(phi,omega)", "grad(omega)", c.omegaLinearUpwind, c.boundedOmega);
+        }
         if (c.transition && conv("div(phi,gammaInt)", c.boundedGamma) != "Gauss limitedLinear 1") throw std::runtime_error("div(phi,gammaInt) must be [bounded] Gauss limitedLinear 1");
         need("divSchemes", "div((nuEff*dev2(T(grad(U)))))", "Gauss linear");
         need("interpolationSchemes", "default", "linear");
@@ -168,8 +185,9 @@ CaseConfig readCaseConfig(const std::string& caseDir)
     {
         Dict s = parseDictFile(caseDir + "/system/fvSolution");
         const Dict& sol = s.sub("solvers");
-        c.solP = readCtl(sol, "p"); c.solU = readCtl(sol, "U"); c.solK = readCtl(sol, "k");
-        c.solOmega = readCtl(sol, "omega"); if (c.transition) c.solGamma = readCtl(sol, "gammaInt");
+        c.solP = readCtl(sol, "p"); c.solU = readCtl(sol, "U");
+        if (c.salsa) c.solNuTilda = readCtl(sol, "nuTilda");
+        else { c.solK = readCtl(sol, "k"); c.solOmega = readCtl(sol, "omega"); if (c.transition) c.solGamma = readCtl(sol, "gammaInt"); }
         const Dict& simple = s.sub(c.transient ? "PIMPLE" : "SIMPLE");
         if (c.transient) {
             c.nOuter = int(simple.scalarOr("nOuterCorrectors", 1)); c.nCorr = int(simple.scalarOr("nCorrectors", 1));
@@ -183,10 +201,11 @@ CaseConfig readCaseConfig(const std::string& caseDir)
         auto finalCtl = [&](const char* name, const SolverCtl& base) { return sol.find(name) ? readCtl(sol, name) : base; };
         c.solPFinal = finalCtl("pFinal", c.solP); c.solUFinal = finalCtl("UFinal", c.solU); c.solKFinal = finalCtl("kFinal", c.solK);
         c.solOmegaFinal = finalCtl("omegaFinal", c.solOmega); c.solGammaFinal = finalCtl("gammaIntFinal", c.solGamma);
+        c.solNuTildaFinal = finalCtl("nuTildaFinal", c.solNuTilda);
         c.solPcorr = finalCtl("pcorr", c.solPFinal);
         // transient: an equation without a relaxation entry is not relaxed (fvMatrix::relax()), except in the final outer corrector,
         // where the factor is then 1
-        if (c.transient) c.relaxU = c.relaxK = c.relaxOmega = c.relaxGamma = 0;
+        if (c.transient) c.relaxU = c.relaxK = c.relaxOmega = c.relaxGamma = c.relaxNuTilda = 0;
         if (s.find("relaxationFactors")) {
             const Dict& rf = s.sub("relaxationFactors");
             if (rf.find("fields")) {
@@ -197,8 +216,8 @@ CaseConfig readCaseConfig(const std::string& caseDir)
             if (rf.find("equations")) {
                 const Dict& e = rf.sub("equations");
                 auto rd = [&](const char* k, double& v) { if (e.find(k)) v = e.scalar(k); };
-                rd("U", c.relaxU); rd("k", c.relaxK); rd("omega", c.relaxOmega); rd("gammaInt", c.relaxGamma);
-                rd("UFinal", c.relaxUFinal); rd("kFinal", c.relaxKFinal); rd("omegaFinal", c.relaxOmegaFinal); rd("gammaIntFinal", c.relaxGammaFinal);
+                rd("U", c.relaxU); rd("k", c.relaxK); rd("omega", c.relaxOmega); rd("gammaInt", c.relaxGamma); rd("nuTilda", c.relaxNuTilda);
+                rd("UFinal", c.relaxUFinal); rd("kFinal", c.relaxKFinal); rd("omegaFinal", c.relaxOmegaFinal); rd("gammaIntFinal", c.relaxGammaFinal); rd("nuTildaFinal", c.relaxNuTildaFinal);
             }
         }
     }

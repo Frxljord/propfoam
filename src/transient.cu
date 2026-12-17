@@ -29,19 +29,19 @@ void Simple::initTransient()
 {
     const size_t nC = m.nC, nB = m.nB;
     U0.alloc(3 * nC); U00.alloc(3 * nC); U000.alloc(3 * nC); Ub0.alloc(3 * nB); Ub00.alloc(3 * nB); Ub000.alloc(3 * nB);
-    for (auto* a : {&k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000}) a->alloc(nC);
+    for (auto* a : {&k0, &k00, &k000, &om0, &om00, &om000, &ga0, &ga00, &ga000, &nt0, &nt00, &nt000}) a->alloc(nC);
     phi0.alloc(m.nF); phi00.alloc(m.nF); phi000.alloc(m.nF); ddtFlux.alloc(m.nF);
     phi0.copyFrom(phi); phi00.copyFrom(phi); phi000.copyFrom(phi);
     meshPhi.alloc(m.nF); meshPhi.zero();
-    U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in);
+    U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in); nt0.copyFrom(nuTilda.in);
     time = cfg.startTime;
 }
 
 void Simple::storeOldTimes()
 {
-    U000.copyFrom(U00); Ub000.copyFrom(Ub00); k000.copyFrom(k00); om000.copyFrom(om00); ga000.copyFrom(ga00);
-    U00.copyFrom(U0); Ub00.copyFrom(Ub0); k00.copyFrom(k0); om00.copyFrom(om0); ga00.copyFrom(ga0);
-    U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in);
+    U000.copyFrom(U00); Ub000.copyFrom(Ub00); k000.copyFrom(k00); om000.copyFrom(om00); ga000.copyFrom(ga00); nt000.copyFrom(nt00);
+    U00.copyFrom(U0); Ub00.copyFrom(Ub0); k00.copyFrom(k0); om00.copyFrom(om0); ga00.copyFrom(ga0); nt00.copyFrom(nt0);
+    U0.copyFrom(U.in); Ub0.copyFrom(U.b); k0.copyFrom(k.in); om0.copyFrom(omega.in); ga0.copyFrom(gam.in); nt0.copyFrom(nuTilda.in);
     if (cfg.moving) { if (Uf000.n) Uf000.copyFrom(Uf00); if (Uf00.n) Uf00.copyFrom(Uf0); Uf0.copyFrom(Uf); }
     else { phi000.copyFrom(phi00); phi00.copyFrom(phi0); phi0.copyFrom(phi); }
 }

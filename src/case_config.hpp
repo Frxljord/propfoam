@@ -17,15 +17,26 @@ struct CaseConfig {
     std::string zone = "rotatingZone";
     // SIMPLE
     int nNonOrth = 0;
-    double relaxP = 1, relaxU = 1, relaxK = 1, relaxOmega = 1, relaxGamma = 1;
+    double relaxP = 1, relaxU = 1, relaxK = 1, relaxOmega = 1, relaxGamma = 1, relaxNuTilda = 1;
     std::map<std::string, double> residualControl;
-    SolverCtl solP, solU, solK, solOmega, solGamma;
+    SolverCtl solP, solU, solK, solOmega, solGamma, solNuTilda;
     // schemes (validated against fvSchemes, see Simple::validateCase)
     // gradSchemes: per-field entries grad(p), grad(U), grad(k), grad(omega), grad(gammaInt), else default
-    GradSpec gradDefault, gradP, gradU{0, true}, gradK, gradOmega, gradGamma;
+    GradSpec gradDefault, gradP, gradU{0, true}, gradK, gradOmega, gradGamma, gradNuTilda;
     bool consistent = false;   // SIMPLE consistent yes: SIMPLEC (rAtU = 1/(1/rAU - H1))
     double snGradLimit = 0.33;   // limitedSnGrad coefficient; < 0: unlimited 'corrected'
     bool kLinearUpwind = false, omegaLinearUpwind = false;   // div(phi,k|omega): 'bounded Gauss linearUpwind grad(.)' instead of upwind
+    // SpalartAllmarasSALSA (strain-adaptive linear SA, Rung et al. 2003; the formulation of github.com/JanisGeise/OF_SA_SALSA).
+    // One transported variable, nuTilda; k, omega and gammaInt are not used. Steady and transient, not the IDDES/fast paths.
+    bool salsa = false;
+    bool nuTildaLinearUpwind = false, boundedNuTilda = true;   // div(phi,nuTilda)
+    double saSigma = 0.66666, saKappa = 0.41, saCb1 = 0.1355, saCb2 = 0.0, saCw2 = 0.3, saCw3 = 2.0, saCv1 = 7.1, saCs = 0.3;
+    bool saFt2 = false; double saCt3 = 1.2, saCt4 = 0.5;
+    bool useSmod = true;        // production from the strain rate S* (1/chi + fv1) instead of the vorticity Stilda
+    bool useGamma = true;       // Cb1 scaled by Gamma_eff (the strain adaptation); off: plain Spalart-Allmaras
+    bool useRmod = true;        // Edwards' r: min(1.6 tanh(0.7 Psi/Shat), 10), Psi = sqrt(rhoInf/rho) nuTilda/(kappa y)^2
+    double saRhoInf = 1.0;      // only enters useRmod; the solver is incompressible, so rho = 1
+    double nuTildaMin = 0;
     // kOmegaSST(Base) coefficients
     double alphaK1 = 0.85, alphaK2 = 1.0, alphaOmega1 = 0.5, alphaOmega2 = 0.856, gamma1 = 5.0 / 9.0, gamma2 = 0.44;
     double beta1 = 0.075, beta2 = 0.0828, betaStar = 0.09, a1 = 0.31, b1 = 1.0, c1 = 10.0;
@@ -60,8 +71,8 @@ struct CaseConfig {
     double deltaT = 0, startTime = 0, endTime = 0, writeDeltaT = 0;
     int nOuter = 1, nCorr = 1;
     bool momentumPredictor = true, turbOnFinalOnly = true, correctPhi = true;
-    double relaxPFinal = 1, relaxUFinal = 1, relaxKFinal = 1, relaxOmegaFinal = 1, relaxGammaFinal = 1;   // 1: no under-relaxation, but a diagonally dominant matrix
-    SolverCtl solPFinal, solUFinal, solKFinal, solOmegaFinal, solGammaFinal, solPcorr;
+    double relaxPFinal = 1, relaxUFinal = 1, relaxKFinal = 1, relaxOmegaFinal = 1, relaxGammaFinal = 1, relaxNuTildaFinal = 1;   // 1: no under-relaxation, but a diagonally dominant matrix
+    SolverCtl solPFinal, solUFinal, solKFinal, solOmegaFinal, solGammaFinal, solNuTildaFinal, solPcorr;
     bool mrf = true;            // MRF source terms (off when the zone physically moves)
     bool moving = false;        // constant/dynamicMeshDict: solid-body rotation of `zone`, coupled by NCC
     std::vector<int> cellPerm, bfacePerm;    // 180-degree symmetric rotor: cell / boundary face images

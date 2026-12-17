@@ -159,6 +159,8 @@ AMGX stops at a different iterate than GAMG. At loose tolerances (`1e-7`, `relTo
 | --- | --- |
 | `simulationType RAS; RASModel kOmegaSST;` | SST, OpenFOAM v2512 `kOmegaSST` (no `gammaInt` field or scheme needed) |
 | `simulationType RAS; RASModel kOmegaSSTGamma;` | SST with the one-equation intermittency model (Menter et al. 2015) |
+| `simulationType RAS; RASModel SpalartAllmarasSALSA;` | Strain-adaptive linear Spalart-Allmaras (Rung et al. 2003), in the formulation of [OF_SA_SALSA](https://github.com/JanisGeise/OF_SA_SALSA). Fully turbulent, not a transition model. Needs `nuTilda` and `nut`, `div(phi,nuTilda)`, a `nuTilda` solver. Steady and transient RAS; FP64 assembly only |
+| `simulationType RAS; RASModel SpalartAllmaras;` | OpenFOAM v2512 `SpalartAllmaras` (the SALSA switches below off, `Cb2 0.622`) |
 | `simulationType LES; LESModel kOmegaSSTGammaIDDES;` | The same transition model in SST-IDDES (transient only) |
 
 ```
@@ -180,6 +182,18 @@ The fields are those of the RAS model (`k`, `omega`, `nut`, `gammaInt`), so a RA
 **Reference.** The same model was built as an OpenFOAM library for comparison (the library and the test-case generator are not part of this repository). On a 10,368-cell sliding-mesh case, fields agree to about 1e-8 relative in the default setup. One difference is deliberate: OpenFOAM v2512 gives cells with a wall face the wall normal of an unrelated face, which changes `delta` there. It matters only where such cells are not in RANS mode (up to 0.3% in `k` in one test).
 
 **Before using it for LES.** `div(phi,U)` supports `linearUpwind`, which is dissipative for resolved turbulence, and the less dissipative `LUST` (`bounded Gauss LUST grad(U)`, 75% linear and 25% linear-upwind). The model has been checked against OpenFOAM, not validated against experiment or DNS.
+
+**SpalartAllmarasSALSA.** One transported variable, `nuTilda`, with `nut = nuTilda fv1`; `k`, `omega` and `gammaInt` are not read or written. Options, in `RAS {}` or `SpalartAllmarasSALSACoeffs {}` (defaults as in OF_SA_SALSA):
+
+| Entry | Default | Meaning |
+|---|---|---|
+| `useSmod` | `true` | Production from the strain rate `S* (1/chi + fv1)` instead of the vorticity `Stilda` |
+| `useRmod` | `true` | Edwards' `r = min(1.6 tanh(0.7 Psi / Shat), 10)` in `fw` |
+| `useGamma` | `true` | `Cb1` and `Cw1` scaled by `sqrt(min(1.25, max(gamma, 0.75)))`, the strain adaptation |
+| `Cb2` | `0` | `0.622` in `SpalartAllmaras` (the explicit `Cb2/sigma |grad nuTilda|^2` term) |
+| `ft2`, `rhoInf`, `sigmaNut`, `kappa`, `Cb1`, `Cw2`, `Cw3`, `Cv1`, `Cs`, `Ct3`, `Ct4` | as OpenFOAM, `rhoInf 1` | `rhoInf` only enters `useRmod` (the solver is incompressible, so `rho = 1`) |
+
+The diffusion is the standard `(nuTilda + nu)/sigma`, as in OF_SA_SALSA, not the original SALSA `nu + nuTilda/sigma`. The wall distance is the `meshWave` distance, `nuTilda` is `fixedValue 0` on walls, and `nut` takes `nutLowReWallFunction` or `nutUSpaldingWallFunction`. With `SpalartAllmaras` (all three switches off, `Cb2 0.622`), a 34k-cell flat plate agrees with v2512 `simpleFoam` in the skin friction to the digits compared (3000 iterations, `Cb2 0` in both because of the divergence below). SALSA itself has no OpenFOAM reference here. With `Cb2 0.622` and `nuTilda` 3 nu at the inlet, both codes diverged on that plate.
 
 ### Wall boundary conditions
 
